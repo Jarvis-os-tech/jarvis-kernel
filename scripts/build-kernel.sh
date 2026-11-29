@@ -12,7 +12,12 @@ export _enable_rust="${_enable_rust:-no}"
 export CPU_QUOTA="${CPU_QUOTA:-60%}"
 export PKGDEST="$ROOT/out"
 
-mkdir -p "$PKGDEST"
+# Kbuild rejects spaces/colons in $(abs_srctree); relocate makepkg build tree when needed.
+if [[ -z "${BUILDDIR:-}" && "$ROOT" == *[[:space:]:]* ]]; then
+  export BUILDDIR="${XDG_CACHE_HOME:-$HOME/.cache}/jarvis-kernel-build"
+fi
+
+mkdir -p "$PKGDEST" ${BUILDDIR:+"$BUILDDIR"}
 
 missing=()
 for cmd in clang ld.lld llvm-strip pahole bison flex cpio makepkg bc; do
