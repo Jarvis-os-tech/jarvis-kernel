@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <linux/reboot.h>
@@ -135,20 +136,33 @@ int main(void) {
     char buf[512];
     read_small("/proc/sys/kernel/sched_bore", buf, sizeof(buf));
     printf("[SCHED] sched_bore=%s\n", buf);
+    if (strcmp(buf, "1") != 0) {
+        fprintf(stderr, "[FAIL] sched_bore disabled (%s)\n", buf);
+        failures++;
+    }
 
     read_small("/sys/block/vda/queue/scheduler", buf, sizeof(buf));
     printf("[IO]    vda_scheduler=%s\n", buf);
-    if (!strstr(buf, "adios")) {
-        fprintf(stderr, "[WARN] adios scheduler missing on vda\n");
+    if (!strstr(buf, "[adios]")) {
+        fprintf(stderr, "[FAIL] adios scheduler not active on vda (%s)\n", buf);
+        failures++;
     }
 
     read_small("/proc/sys/net/ipv4/tcp_available_congestion_control", buf, sizeof(buf));
     printf("[NET]   tcp_available=%s\n", buf);
     read_small("/proc/sys/net/ipv4/tcp_congestion_control", buf, sizeof(buf));
     printf("[NET]   tcp_active=%s\n", buf);
+    if (strcmp(buf, "bbr3") != 0) {
+        fprintf(stderr, "[FAIL] expected tcp_congestion_control=bbr3, got %s\n", buf);
+        failures++;
+    }
 
     read_small("/sys/module/module/parameters/sig_enforce", buf, sizeof(buf));
     printf("[MOD]   sig_enforce=%s\n", buf);
+    if (strcmp(buf, "Y") != 0) {
+        fprintf(stderr, "[FAIL] module signature enforcement inactive (%s)\n", buf);
+        failures++;
+    }
 
     /* Load dibs.ko if modular, then jarvis.ko */
     if (load_ko("/lib/modules/dibs.ko") < 0)
@@ -308,6 +322,37 @@ int main(void) {
                 }
                 fcntl(jfd, F_SETFL, flags);
             }
+
+            /* poll() on empty queue returns 0 without error, FLUSH resets cleanly */
+            struct pollfd pfd = { .fd = jfd, .events = POLLIN };
+            int prc = poll(&pfd, 1, 0);
+            if (prc != 0 || ioctl(jfd, JARVIS_IOC_FLUSH, 0) != 0) {
+                fprintf(stderr, "[FAIL] poll/flush check failed (prc=%d errno=%d)\n", prc, errno);
+                failures++;
+            }
+
+            /* DIBS loopback DMB registration, unregistration, and close() cleanup */
+            struct jarvis_dibs_reg dreg = { .dmb_len = 4096 };
+            if (ioctl(jfd, JARVIS_IOC_DIBS_REG, &dreg) != 0 || dreg.dmb_tok == 0) {
+                fprintf(stderr, "[FAIL] JARVIS_IOC_DIBS_REG: %s\n", strerror(errno));
+                failures++;
+            } else {
+                __u32 unreg_slot = dreg.slot;
+                if (ioctl(jfd, JARVIS_IOC_DIBS_UNREG, &unreg_slot) != 0) {
+                    fprintf(stderr, "[FAIL] JARVIS_IOC_DIBS_UNREG: %s\n", strerror(errno));
+                    failures++;
+                } else {
+                    /* Leave one DMB allocated across close(jfd) to cover release_all */
+                    struct jarvis_dibs_reg leak_chk = { .dmb_len = 4096 };
+                    if (ioctl(jfd, JARVIS_IOC_DIBS_REG, &leak_chk) != 0) {
+                        fprintf(stderr, "[FAIL] second JARVIS_IOC_DIBS_REG: %s\n", strerror(errno));
+                        failures++;
+                    } else {
+                        printf("[DIBS]  reg/unreg/release verified (tok=%llu slot=%u)\n",
+                               (unsigned long long)dreg.dmb_tok, dreg.slot);
+                    }
+                }
+            }
         }
 
         /* Verify kernel keyring store/get/del without refcount leaks */
@@ -353,6 +398,24 @@ int main(void) {
 
     read_small("/sys/class/misc/jarvis/state", buf, sizeof(buf));
     printf("[SYSFS] state=%s\n", buf);
+    if (strcmp(buf, "offline") != 0) {
+        fprintf(stderr, "[FAIL] expected state=offline after release, got %s\n", buf);
+        failures++;
+    }
+    read_small("/sys/class/misc/jarvis/model", buf, sizeof(buf));
+    printf("[SYSFS] model=%s\n", buf);
+    if (strcmp(buf, "jarvis-kvm-test") != 0) {
+        fprintf(stderr, "[FAIL] sysfs model mismatch (%s)\n", buf);
+        failures++;
+    }
+    read_small("/sys/class/misc/jarvis/pending", buf, sizeof(buf));
+    printf("[SYSFS] pending=%s\n", buf);
+    char tbl[4096];
+    read_small("/sys/class/misc/jarvis/policy/policy_table", tbl, sizeof(tbl));
+    if (!strstr(tbl, "/etc") || !strstr(tbl, "FileSystemMCP:read_file")) {
+        fprintf(stderr, "[FAIL] policy_table missing default rules\n");
+        failures++;
+    }
     read_small("/sys/class/misc/jarvis/sysmon/mem_total", buf, sizeof(buf));
     printf("[SYSFS] sysmon/mem_total=%s MiB\n", buf);
 

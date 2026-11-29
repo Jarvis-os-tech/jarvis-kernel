@@ -9,7 +9,8 @@ export _processor_opt="${_processor_opt:-GENERIC_V3}"
 export _use_llvm_lto="${_use_llvm_lto:-thin}"
 export _localmodcfg="${_localmodcfg:-yes}"
 export _enable_rust="${_enable_rust:-no}"
-export CPU_QUOTA="${CPU_QUOTA:-60%}"
+# systemd CPUQuota= is per core (100% = 1 CPU); 250% avoids ThinLTO link stalls while keeping nice -n 15 polite.
+export CPU_QUOTA="${CPU_QUOTA:-250%}"
 export PKGDEST="$ROOT/out"
 
 # Kbuild rejects spaces/colons in $(abs_srctree); relocate makepkg build tree when needed.

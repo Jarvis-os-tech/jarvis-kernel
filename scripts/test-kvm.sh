@@ -139,7 +139,7 @@ else
   KVM_ARGS=(-cpu max)
 fi
 
-CMDLINE="console=ttyS0 quiet loglevel=4 rdinit=/init panic=1"
+CMDLINE="console=ttyS0 quiet loglevel=4 threadirqs rdinit=/init panic=1"
 if [[ ${REQUIRE_KVM:-0} == 1 && ${KERNEL_ENFORCES_MODULE_SIG:-0} != 1 ]]; then
   CMDLINE+=" module.sig_enforce=1"
 fi
@@ -147,16 +147,21 @@ fi
 echo "Booting $KERNEL_IMG in QEMU (${KVM_ARGS[*]})..."
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
-timeout 180 qemu-system-x86_64 \
+rc=0
+timeout -k 10s 180 qemu-system-x86_64 \
   "${KVM_ARGS[@]}" \
   -m 512M \
   -smp 2 \
-  -nographic \
+  -display none \
+  -monitor none \
+  -serial "file:$LOG" \
   -nic none \
   -no-reboot \
   -kernel "$KERNEL_IMG" \
   -initrd "$INITRD" \
   -drive "file=$DISK_IMG,if=virtio,format=raw" \
-  -append "$CMDLINE" 2>&1 | tee "$LOG"
+  -append "$CMDLINE" </dev/null || rc=$?
+cat "$LOG"
+[[ $rc == 0 ]] || exit "$rc"
 grep -q '^=== JARVIS_KVM_SMOKE_PASS ===' "$LOG"
 ! grep -q 'JARVIS_KVM_SMOKE_FAIL' "$LOG"
