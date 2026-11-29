@@ -51,10 +51,12 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger -s pci -s hdaudio
 ```
 
-## 4. Virtual Memory Watermarks (`/etc/sysctl.d/99-jarvis-memory.conf`)
+## 4. Virtual Memory Watermarks (`/etc/sysctl.d/zz-jarvis-memory.conf`)
 
-Avoid `swap_cluster_alloc_table` `order:0` page allocation stalls on 7.4 GiB
-RAM + zram while keeping `pipewire` / `jarvis-voice` un-swapped:
+Use `zz-` so this file sorts after `/etc/sysctl.d/99-omarchy-sysctl.conf`
+(`vm.swappiness=150`), avoiding `swap_cluster_alloc_table` `order:0` page
+allocation stalls on 7.4 GiB RAM + zram while keeping `pipewire` / `jarvis-voice`
+un-swapped:
 
 ```ini
 vm.swappiness = 60
