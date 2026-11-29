@@ -17,11 +17,11 @@ static inline int  jarvis_keys_init(void)  { return 0; }
 static inline void jarvis_keys_exit(void)  {}
 static inline long jarvis_keys_ioctl(unsigned int cmd, void __user *uarg)
 {
-	return -ENOTSUPP;
+	return -EOPNOTSUPP;
 }
 static inline int  jarvis_key_lookup(const char *id, char *buf, size_t buflen)
 {
-	return -ENOTSUPP;
+	return -EOPNOTSUPP;
 }
 
 #endif /* CONFIG_JARVIS_KEYS */

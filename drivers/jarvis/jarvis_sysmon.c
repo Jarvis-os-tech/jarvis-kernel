@@ -33,9 +33,9 @@
 #include <linux/mm.h>
 #include <linux/sched/loadavg.h>
 #include <linux/cpumask.h>
+#include <linux/swap.h>
 #include <linux/thermal.h>
 #include <linux/uaccess.h>
-#include <linux/seq_buf.h>
 
 #include <uapi/linux/jarvis.h>
 #include "jarvis_sysmon.h"
@@ -53,17 +53,27 @@ static void sample_cpu(struct jarvis_sysmon *s)
 
 static void sample_memory(struct jarvis_sysmon *s)
 {
-	struct sysinfo si;
+	struct sysinfo si = {};
+	long avail_pages;
+	long free_swap;
+
 	si_meminfo(&si);
+	avail_pages = si_mem_available();
+	free_swap = get_nr_swap_pages();
 
 	/* si.mem_unit bytes per page unit */
 	s->mem_total_mb = ((u64)si.totalram * si.mem_unit) >> 20;
 	s->mem_free_mb  = ((u64)si.freeram  * si.mem_unit) >> 20;
-	s->swap_total_mb = ((u64)si.totalswap * si.mem_unit) >> 20;
-	s->swap_free_mb  = ((u64)si.freeswap  * si.mem_unit) >> 20;
+	/* total_swap_pages/si_swapinfo() are not exported to modules; keep 0 cleanly */
+	s->swap_total_mb = 0;
+	s->swap_free_mb  = free_swap > 0
+			   ? ((u64)free_swap * PAGE_SIZE) >> 20
+			   : 0;
 
 	/* mem_avail ≈ free + reclaimable page-cache (stable since 4.1) */
-	s->mem_avail_mb = (si_mem_available() * PAGE_SIZE) >> 20;
+	s->mem_avail_mb = avail_pages > 0
+			  ? ((u64)avail_pages * PAGE_SIZE) >> 20
+			  : s->mem_free_mb;
 }
 
 static void sample_thermal(struct jarvis_sysmon *s)
@@ -73,12 +83,15 @@ static void sample_thermal(struct jarvis_sysmon *s)
 	 * thermal_zone_get_zone_by_name() is the stable exported API for
 	 * looking up a registered zone by its type string. There is no
 	 * exported iterator for all zones from a module; probe well-known
-	 * x86 zone names instead. Zones not present return ERR_PTR(-ENODEV).
+	 * x86 zone names (including Alder/Raptor Lake ACPI zones).
+	 * Zones not present return ERR_PTR(-ENODEV).
 	 */
 	static const char * const known_zones[] = {
-		"x86_pkg_temp", "acpitz", "k10temp", "coretemp",
+		"x86_pkg_temp", "TCPU", "SEN1", "TCPU_PCI",
+		"acpitz", "INT3400 Thermal", "k10temp", "coretemp",
+		"pch_alderlake", "pch_raptorlake",
 		"pch_skylake", "pch_cannonlake", "pch_cometlake",
-		"INT3400 Thermal", "B0D4", "B0D3",
+		"B0D4", "B0D3", "iwlwifi_1", "nvme",
 		NULL
 	};
 	struct thermal_zone_device *tz;
@@ -130,8 +143,9 @@ void jarvis_sysmon_sample(struct jarvis_sysmon *s)
 static ssize_t cpu_load_show(struct device *dev,
 			     struct device_attribute *attr, char *buf)
 {
-	struct jarvis_sysmon s;
-	jarvis_sysmon_sample(&s);
+	struct jarvis_sysmon s = {};
+
+	sample_cpu(&s);
 	return sysfs_emit(buf, "%u\n", s.cpu_load_1min);
 }
 static DEVICE_ATTR_RO(cpu_load);
@@ -146,8 +160,9 @@ static DEVICE_ATTR_RO(cpu_count);
 static ssize_t mem_total_show(struct device *dev,
 			      struct device_attribute *attr, char *buf)
 {
-	struct jarvis_sysmon s;
-	jarvis_sysmon_sample(&s);
+	struct jarvis_sysmon s = {};
+
+	sample_memory(&s);
 	return sysfs_emit(buf, "%llu\n", s.mem_total_mb);
 }
 static DEVICE_ATTR_RO(mem_total);
@@ -155,8 +170,9 @@ static DEVICE_ATTR_RO(mem_total);
 static ssize_t mem_avail_show(struct device *dev,
 			      struct device_attribute *attr, char *buf)
 {
-	struct jarvis_sysmon s;
-	jarvis_sysmon_sample(&s);
+	struct jarvis_sysmon s = {};
+
+	sample_memory(&s);
 	return sysfs_emit(buf, "%llu\n", s.mem_avail_mb);
 }
 static DEVICE_ATTR_RO(mem_avail);
@@ -164,11 +180,11 @@ static DEVICE_ATTR_RO(mem_avail);
 static ssize_t thermal_show(struct device *dev,
 			    struct device_attribute *attr, char *buf)
 {
-	struct jarvis_sysmon s;
+	struct jarvis_sysmon s = {};
 	ssize_t len = 0;
 	int i;
 
-	jarvis_sysmon_sample(&s);
+	sample_thermal(&s);
 	for (i = 0; i < (int)s.thermal_count && i < JARVIS_THERMAL_MAX_ZONES; i++)
 		len += sysfs_emit_at(buf, len, "%d ", s.thermal_celsius[i]);
 	if (len > 0)
@@ -182,8 +198,9 @@ static DEVICE_ATTR_RO(thermal);
 static ssize_t thermal_crit_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
-	struct jarvis_sysmon s;
-	jarvis_sysmon_sample(&s);
+	struct jarvis_sysmon s = {};
+
+	sample_thermal(&s);
 	return sysfs_emit(buf, "%d\n", s.thermal_crit_c);
 }
 static DEVICE_ATTR_RO(thermal_crit);

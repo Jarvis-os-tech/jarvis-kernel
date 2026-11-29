@@ -48,7 +48,7 @@ new file mode 100644
 +config JARVIS_DIBS
 +	bool "JARVIS zero-copy DIBS shared-memory integration"
 +	depends on JARVIS
-+	depends on DIBS
++	depends on DIBS = y || JARVIS = m
 +	default y
 +	help
 +	  Register the JARVIS driver as a DIBS (Direct Internal Buffer Sharing)
@@ -155,7 +155,7 @@ diff --git a/drivers/jarvis/jarvis_core.c b/drivers/jarvis/jarvis_core.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/jarvis/jarvis_core.c
-@@ -0,0 +1,620 @@
+@@ -0,0 +1,759 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * JARVIS AI Kernel Integration Driver - Core
@@ -197,6 +197,7 @@ new file mode 100644
 +#include <linux/wait.h>
 +#include <linux/sysfs.h>
 +#include <linux/device.h>
++#include <linux/vmalloc.h>
 +
 +#include <linux/jarvis.h>
 +#include <uapi/linux/jarvis.h>
@@ -210,11 +211,12 @@ new file mode 100644
 +	struct jarvis_query q;
 +};
 +
-+/* Response waiting for a caller blocked on jarvis_query_wait() */
++/* Response waiting for a caller blocked on jarvis_query_sync() */
 +struct jarvis_pending {
 +	u64 id;
 +	struct completion done;
-+	struct jarvis_response resp;
++	struct jarvis_response *resp; /* allocated by RESPOND, freed by waiter */
++	int err;
 +	struct list_head node;
 +};
 +
@@ -230,8 +232,9 @@ new file mode 100644
 +static DECLARE_WAIT_QUEUE_HEAD(query_wq);
 +static DEFINE_SPINLOCK(fifo_lock);
 +
-+/* AI daemon file state — at most one opener */
++/* AI daemon file state — concurrent opens permitted, one active broker fd */
 +static DEFINE_MUTEX(daemon_lock);
++static struct file *daemon_filp;
 +static bool daemon_connected;
 +
 +/* Daemon-reported state */
@@ -246,6 +249,61 @@ new file mode 100644
 +
 +/* Monotonically increasing query ID */
 +static atomic64_t next_query_id = ATOMIC64_INIT(1);
++
++static const char *jarvis_provider_name(u32 provider)
++{
++	switch (provider) {
++	case JARVIS_PROVIDER_NONE:          return "none";
++	case JARVIS_PROVIDER_OLLAMA:        return "ollama";
++	case JARVIS_PROVIDER_CLAUDE:        return "claude";
++	case JARVIS_PROVIDER_OPENAI:        return "openai";
++	case JARVIS_PROVIDER_OPENAI_COMPAT: return "openai_compat";
++	default:                            return "unknown";
++	}
++}
++
++static int jarvis_claim_daemon(struct file *filp, bool require_write)
++{
++	bool newly_connected = false;
++
++	if (require_write && !(filp->f_mode & FMODE_WRITE))
++		return -EACCES;
++
++	if (READ_ONCE(daemon_filp) == filp)
++		return 0;
++
++	mutex_lock(&daemon_lock);
++	if (daemon_filp && daemon_filp != filp) {
++		mutex_unlock(&daemon_lock);
++		return -EBUSY;
++	}
++	if (daemon_filp != filp) {
++		daemon_filp = filp;
++		WRITE_ONCE(daemon_connected, true);
++		if (atomic_read(&jarvis_state) == JARVIS_STATE_OFFLINE)
++			atomic_set(&jarvis_state, JARVIS_STATE_IDLE);
++		newly_connected = true;
++	}
++	mutex_unlock(&daemon_lock);
++
++	if (newly_connected)
++		pr_info("AI daemon connected\n");
++	return 0;
++}
++
++static void jarvis_abort_pending(int err)
++{
++	struct jarvis_pending *pend, *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&pending_lock, flags);
++	list_for_each_entry_safe(pend, tmp, &pending_list, node) {
++		list_del_init(&pend->node);
++		pend->err = err;
++		complete(&pend->done);
++	}
++	spin_unlock_irqrestore(&pending_lock, flags);
++}
 +
 +/* -----------------------------------------------------------------------
 + * Public kernel API
@@ -312,6 +370,7 @@ new file mode 100644
 +		      struct jarvis_response *resp, unsigned long timeout)
 +{
 +	struct jarvis_pending *pend;
++	struct jarvis_response *kresp = NULL;
 +	struct jarvis_qslot *slot;
 +	unsigned long flags;
 +	long rem;
@@ -327,7 +386,7 @@ new file mode 100644
 +	if (!pend)
 +		return -ENOMEM;
 +
-+	/* Heap-allocated: jarvis_qslot is too large (~4 KiB) for the stack. */
++	/* Heap-allocated: jarvis_qslot is ~4 KiB, too large for the kernel stack. */
 +	slot = kzalloc(sizeof(*slot), GFP_KERNEL);
 +	if (!slot) {
 +		kfree(pend);
@@ -335,6 +394,7 @@ new file mode 100644
 +	}
 +
 +	init_completion(&pend->done);
++	INIT_LIST_HEAD(&pend->node);
 +	pend->id = atomic64_fetch_add(1, &next_query_id);
 +
 +	slot->q.id        = pend->id;
@@ -344,6 +404,12 @@ new file mode 100644
 +	memcpy(slot->q.data, data, len);
 +
 +	spin_lock_irqsave(&pending_lock, flags);
++	if (!READ_ONCE(daemon_connected)) {
++		spin_unlock_irqrestore(&pending_lock, flags);
++		kfree(slot);
++		kfree(pend);
++		return -ENODEV;
++	}
 +	list_add_tail(&pend->node, &pending_list);
 +	spin_unlock_irqrestore(&pending_lock, flags);
 +
@@ -354,8 +420,12 @@ new file mode 100644
 +
 +	if (rc) {
 +		spin_lock_irqsave(&pending_lock, flags);
-+		list_del(&pend->node);
++		if (!list_empty(&pend->node))
++			list_del_init(&pend->node);
++		kresp = pend->resp;
++		pend->resp = NULL;
 +		spin_unlock_irqrestore(&pending_lock, flags);
++		kvfree(kresp);
 +		kfree(pend);
 +		return rc;
 +	}
@@ -367,22 +437,34 @@ new file mode 100644
 +	else
 +		rem = wait_for_completion_interruptible(&pend->done);
 +
-+	if (rem < 0) {
-+		rc = rem; /* -ERESTARTSYS */
-+	} else if (rem == 0 && timeout) {
-+		rc = -ETIME;
-+	} else {
-+		*resp = pend->resp;
++	spin_lock_irqsave(&pending_lock, flags);
++	if (!list_empty(&pend->node)) {
++		list_del_init(&pend->node);
++		rc = (rem < 0) ? (int)rem : -ETIME;
++	} else if (pend->err) {
++		rc = pend->err;
++	} else if (pend->resp) {
 +		rc = 0;
++	} else {
++		rc = -EIO;
++	}
++	kresp = pend->resp;
++	pend->resp = NULL;
++	spin_unlock_irqrestore(&pending_lock, flags);
++
++	if (rc == 0 && kresp) {
++		resp->id     = kresp->id;
++		resp->status = kresp->status;
++		resp->flags  = kresp->flags;
++		resp->len    = min_t(u32, kresp->len, JARVIS_MAX_RESP_LEN);
++		if (resp->len)
++			memcpy(resp->data, kresp->data, resp->len);
++		if (resp->len < JARVIS_MAX_RESP_LEN)
++			memset(resp->data + resp->len, 0,
++			       JARVIS_MAX_RESP_LEN - resp->len);
 +	}
 +
-+	/* If timed out/interrupted, remove from pending list */
-+	if (rc) {
-+		spin_lock_irqsave(&pending_lock, flags);
-+		list_del(&pend->node);
-+		spin_unlock_irqrestore(&pending_lock, flags);
-+	}
-+
++	kvfree(kresp);
 +	kfree(pend);
 +	return rc;
 +}
@@ -394,37 +476,37 @@ new file mode 100644
 +
 +static int jarvis_open(struct inode *inode, struct file *filp)
 +{
-+	mutex_lock(&daemon_lock);
-+	if (daemon_connected) {
-+		mutex_unlock(&daemon_lock);
-+		return -EBUSY; /* Only one daemon at a time */
-+	}
-+	daemon_connected = true;
-+	atomic_set(&jarvis_state, JARVIS_STATE_IDLE);
-+	mutex_unlock(&daemon_lock);
-+
-+	pr_info("AI daemon connected\n");
++	/*
++	 * Concurrent opens are permitted for telemetry (STATUS, SYSMON) and
++	 * policy checks; exclusive daemon ownership is claimed lazily on
++	 * read()/poll() or daemon-control ioctls.
++	 */
 +	return 0;
 +}
 +
 +static int jarvis_release(struct inode *inode, struct file *filp)
 +{
-+	struct jarvis_pending *pend, *tmp;
 +	unsigned long flags;
++	bool was_daemon = false;
 +
 +	mutex_lock(&daemon_lock);
-+	daemon_connected = false;
-+	atomic_set(&jarvis_state, JARVIS_STATE_OFFLINE);
++	if (daemon_filp == filp) {
++		daemon_filp = NULL;
++		WRITE_ONCE(daemon_connected, false);
++		atomic_set(&jarvis_state, JARVIS_STATE_OFFLINE);
++		was_daemon = true;
++	}
 +	mutex_unlock(&daemon_lock);
 +
-+	/* Wake any kernel callers blocked in jarvis_query_sync() */
-+	spin_lock_irqsave(&pending_lock, flags);
-+	list_for_each_entry_safe(pend, tmp, &pending_list, node) {
-+		list_del(&pend->node);
-+		pend->resp.status = UINT_MAX; /* error sentinel */
-+		complete(&pend->done);
-+	}
-+	spin_unlock_irqrestore(&pending_lock, flags);
++	if (!was_daemon)
++		return 0;
++
++	spin_lock_irqsave(&fifo_lock, flags);
++	kfifo_reset(&query_fifo);
++	spin_unlock_irqrestore(&fifo_lock, flags);
++
++	jarvis_abort_pending(-ENODEV);
++	jarvis_dibs_release_all();
 +
 +	pr_info("AI daemon disconnected\n");
 +	return 0;
@@ -440,22 +522,38 @@ new file mode 100644
 +	struct jarvis_qslot *slot;
 +	unsigned long flags;
 +	unsigned int copied;
++	bool have_data;
 +	ssize_t ret;
 +
 +	if (count < sizeof(slot->q))
 +		return -EINVAL;
 +
-+	/* Block until data available (or interrupted) */
-+	ret = wait_event_interruptible(query_wq,
-+		({ spin_lock_irqsave(&fifo_lock, flags);
-+		   bool have = !kfifo_is_empty(&query_fifo);
-+		   spin_unlock_irqrestore(&fifo_lock, flags);
-+		   have; }) || (filp->f_flags & O_NONBLOCK));
-+
++	ret = jarvis_claim_daemon(filp, false);
 +	if (ret)
 +		return ret;
 +
-+	/* Heap-allocated: jarvis_qslot is too large (~4 KiB) for the stack. */
++	for (;;) {
++		spin_lock_irqsave(&fifo_lock, flags);
++		have_data = !kfifo_is_empty(&query_fifo);
++		spin_unlock_irqrestore(&fifo_lock, flags);
++
++		if (have_data)
++			break;
++		if (filp->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++
++		ret = wait_event_interruptible(query_wq, ({
++			bool empty;
++			spin_lock_irqsave(&fifo_lock, flags);
++			empty = kfifo_is_empty(&query_fifo);
++			spin_unlock_irqrestore(&fifo_lock, flags);
++			!empty;
++		}));
++		if (ret)
++			return ret;
++	}
++
++	/* Heap-allocated only after queue has data (~4 KiB). */
 +	slot = kmalloc(sizeof(*slot), GFP_KERNEL);
 +	if (!slot)
 +		return -ENOMEM;
@@ -465,7 +563,7 @@ new file mode 100644
 +	spin_unlock_irqrestore(&fifo_lock, flags);
 +
 +	if (!copied)
-+		ret = (filp->f_flags & O_NONBLOCK) ? -EAGAIN : -EIO;
++		ret = -EAGAIN;
 +	else if (copy_to_user(ubuf, &slot->q, sizeof(slot->q)))
 +		ret = -EFAULT;
 +	else
@@ -479,6 +577,9 @@ new file mode 100644
 +{
 +	unsigned long flags;
 +	bool have_data;
++
++	if (READ_ONCE(daemon_filp) && READ_ONCE(daemon_filp) != filp)
++		return EPOLLERR | EPOLLHUP;
 +
 +	poll_wait(filp, &query_wq, wait);
 +
@@ -501,6 +602,8 @@ new file mode 100644
 +		struct jarvis_status st = {};
 +		st.state    = atomic_read(&jarvis_state);
 +		st.provider = atomic_read(&jarvis_provider);
++		strscpy(st.provider_name, jarvis_provider_name(st.provider),
++			sizeof(st.provider_name));
 +		spin_lock_irqsave(&fifo_lock, flags);
 +		st.pending_queries = kfifo_len(&query_fifo);
 +		spin_unlock_irqrestore(&fifo_lock, flags);
@@ -515,6 +618,9 @@ new file mode 100644
 +
 +	case JARVIS_IOC_SET_STATE: {
 +		__u32 state;
++		rc = jarvis_claim_daemon(filp, true);
++		if (rc)
++			return rc;
 +		if (copy_from_user(&state, uarg, sizeof(state)))
 +			return -EFAULT;
 +		if (state > JARVIS_STATE_ERROR)
@@ -526,12 +632,20 @@ new file mode 100644
 +
 +	case JARVIS_IOC_SET_MODEL: {
 +		char name[JARVIS_MODEL_NAME_LEN] = {};
++		bool changed;
++
++		rc = jarvis_claim_daemon(filp, true);
++		if (rc)
++			return rc;
 +		if (copy_from_user(name, uarg, sizeof(name) - 1))
 +			return -EFAULT;
 +		spin_lock_irqsave(&model_lock, flags);
-+		strscpy(jarvis_model, name, sizeof(jarvis_model));
++		changed = (strcmp(jarvis_model, name) != 0);
++		if (changed)
++			strscpy(jarvis_model, name, sizeof(jarvis_model));
 +		spin_unlock_irqrestore(&model_lock, flags);
-+		pr_info("AI model: %s\n", jarvis_model);
++		if (changed)
++			pr_debug("AI model: %s\n", name);
 +		break;
 +	}
 +
@@ -539,14 +653,19 @@ new file mode 100644
 +		struct jarvis_respond_ioc ioc;
 +		struct jarvis_response *resp;
 +		struct jarvis_pending *pend;
++		size_t alloc_sz;
 +		bool found = false;
 +
++		rc = jarvis_claim_daemon(filp, true);
++		if (rc)
++			return rc;
 +		if (copy_from_user(&ioc, uarg, sizeof(ioc)))
 +			return -EFAULT;
 +		if (ioc.len > JARVIS_MAX_RESP_LEN)
 +			return -EINVAL;
 +
-+		resp = kzalloc(sizeof(*resp), GFP_KERNEL);
++		alloc_sz = offsetof(struct jarvis_response, data) + ioc.len;
++		resp = kvzalloc(alloc_sz, GFP_KERNEL);
 +		if (!resp)
 +			return -ENOMEM;
 +
@@ -558,15 +677,16 @@ new file mode 100644
 +		if (ioc.len && copy_from_user(resp->data,
 +					      (void __user *)(uintptr_t)ioc.data_ptr,
 +					      ioc.len)) {
-+			kfree(resp);
++			kvfree(resp);
 +			return -EFAULT;
 +		}
 +
 +		spin_lock_irqsave(&pending_lock, flags);
 +		list_for_each_entry(pend, &pending_list, node) {
 +			if (pend->id == resp->id) {
-+				pend->resp = *resp;
-+				list_del(&pend->node);
++				pend->resp = resp;
++				pend->err  = 0;
++				list_del_init(&pend->node);
 +				complete(&pend->done);
 +				found = true;
 +				break;
@@ -574,23 +694,31 @@ new file mode 100644
 +		}
 +		spin_unlock_irqrestore(&pending_lock, flags);
 +
-+		if (!found)
++		if (!found) {
 +			pr_debug("response for unknown query id %llu\n",
 +				 (unsigned long long)resp->id);
-+		kfree(resp);
++			kvfree(resp);
++		}
 +		break;
 +	}
 +
 +	case JARVIS_IOC_FLUSH: {
++		rc = jarvis_claim_daemon(filp, true);
++		if (rc)
++			return rc;
 +		spin_lock_irqsave(&fifo_lock, flags);
 +		kfifo_reset(&query_fifo);
 +		spin_unlock_irqrestore(&fifo_lock, flags);
-+		pr_info("query queue flushed\n");
++		jarvis_abort_pending(-ECONNRESET);
++		pr_debug("query queue flushed\n");
 +		break;
 +	}
 +
 +	case JARVIS_IOC_SET_PROVIDER: {
 +		__u32 provider;
++		rc = jarvis_claim_daemon(filp, true);
++		if (rc)
++			return rc;
 +		if (copy_from_user(&provider, uarg, sizeof(provider)))
 +			return -EFAULT;
 +		if (provider > JARVIS_PROVIDER_OPENAI_COMPAT)
@@ -628,6 +756,9 @@ new file mode 100644
 +	/* DIBS ioctls */
 +	case JARVIS_IOC_DIBS_REG:
 +	case JARVIS_IOC_DIBS_UNREG:
++		rc = jarvis_claim_daemon(filp, true);
++		if (rc)
++			return rc;
 +		rc = jarvis_dibs_ioctl(cmd, uarg);
 +		break;
 +
@@ -729,32 +860,40 @@ new file mode 100644
 +{
 +	int rc;
 +
-+	/* 1. Register the misc device first (creates sysfs node) */
-+	rc = misc_register(&jarvis_misc);
++	/* 1. Initialize security policy table BEFORE exposing /dev/jarvis */
++	rc = jarvis_policy_load_defaults();
 +	if (rc) {
-+		pr_err("failed to register misc device: %d\n", rc);
++		pr_err("failed to initialize default policy table: %d\n", rc);
 +		return rc;
 +	}
 +
-+	/* 2. Security policy engine (must be up before any dispatch) */
-+	rc = jarvis_policy_init(jarvis_misc.this_device);
-+	if (rc)
-+		pr_warn("policy init failed (%d) — running permissive\n", rc);
-+
-+	/* 3. Secure key storage */
++	/* 2. Secure key storage & DIBS client */
 +	rc = jarvis_keys_init();
 +	if (rc)
 +		pr_warn("keys init failed (%d) — API keys must be env-based\n", rc);
 +
-+	/* 4. System monitor */
-+	rc = jarvis_sysmon_init(jarvis_misc.this_device);
-+	if (rc)
-+		pr_warn("sysmon init failed (%d) — hardware metrics unavailable\n", rc);
-+
-+	/* 5. DIBS zero-copy buffers (non-fatal) */
 +	rc = jarvis_dibs_init();
 +	if (rc)
 +		pr_info("DIBS init failed (%d) — zero-copy path disabled\n", rc);
++
++	/* 3. Expose /dev/jarvis only after core state is ready */
++	rc = misc_register(&jarvis_misc);
++	if (rc) {
++		pr_err("failed to register misc device: %d\n", rc);
++		jarvis_dibs_exit();
++		jarvis_keys_exit();
++		jarvis_policy_exit(NULL);
++		return rc;
++	}
++
++	/* 4. Sysfs attribute groups on the registered misc device */
++	rc = jarvis_policy_sysfs_init(jarvis_misc.this_device);
++	if (rc)
++		pr_warn("policy sysfs init failed (%d)\n", rc);
++
++	rc = jarvis_sysmon_init(jarvis_misc.this_device);
++	if (rc)
++		pr_warn("sysmon init failed (%d) — hardware metrics unavailable\n", rc);
 +
 +	pr_info("linux-jarvisos: JARVIS AI integration driver loaded (/dev/jarvis)\n");
 +	return 0;
@@ -780,7 +919,7 @@ diff --git a/drivers/jarvis/jarvis_dibs.c b/drivers/jarvis/jarvis_dibs.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/jarvis/jarvis_dibs.c
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,276 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * JARVIS AI Kernel Integration Driver - DIBS client
@@ -808,7 +947,7 @@ new file mode 100644
 +
 +#include <linux/module.h>
 +#include <linux/slab.h>
-+#include <linux/spinlock.h>
++#include <linux/mutex.h>
 +#include <linux/dibs.h>
 +#include <linux/uaccess.h>
 +
@@ -816,14 +955,29 @@ new file mode 100644
 +#include "jarvis_dibs.h"
 +
 +#define JARVIS_DIBS_MAX_SLOTS   8
++#define JARVIS_DIBS_MAX_LEN     (16U * 1024U * 1024U)
 +
 +struct jarvis_dmb_slot {
 +	bool             used;
++	struct dibs_dev *dev;
 +	struct dibs_dmb  dmb;
 +};
 +
 +static struct jarvis_dmb_slot slots[JARVIS_DIBS_MAX_SLOTS];
-+static DEFINE_SPINLOCK(slots_lock);
++static struct dibs_dev *active_dibs_dev;
++static DEFINE_MUTEX(dibs_mutex);
++static struct dibs_client jarvis_dibs_client;
++
++static void release_slot_locked(int slot)
++{
++	struct dibs_dev *dev = slots[slot].dev;
++
++	if (slots[slot].used && dev && slots[slot].dmb.cpu_addr &&
++	    dev->ops && dev->ops->unregister_dmb) {
++		dev->ops->unregister_dmb(dev, &slots[slot].dmb);
++	}
++	memset(&slots[slot], 0, sizeof(slots[slot]));
++}
 +
 +/* -----------------------------------------------------------------------
 + * DIBS client callbacks
@@ -831,12 +985,28 @@ new file mode 100644
 +
 +static void jarvis_dibs_add_dev(struct dibs_dev *dibs)
 +{
++	mutex_lock(&dibs_mutex);
++	if (!active_dibs_dev)
++		active_dibs_dev = dibs;
++	mutex_unlock(&dibs_mutex);
++
 +	pr_debug("DIBS device added: fabric 0x%04x\n",
 +		 dibs->ops->get_fabric_id(dibs));
 +}
 +
 +static void jarvis_dibs_del_dev(struct dibs_dev *dibs)
 +{
++	int i;
++
++	mutex_lock(&dibs_mutex);
++	for (i = 0; i < JARVIS_DIBS_MAX_SLOTS; i++) {
++		if (slots[i].used && slots[i].dev == dibs)
++			release_slot_locked(i);
++	}
++	if (active_dibs_dev == dibs)
++		active_dibs_dev = NULL;
++	mutex_unlock(&dibs_mutex);
++
 +	pr_debug("DIBS device removed\n");
 +}
 +
@@ -856,7 +1026,6 @@ new file mode 100644
 +
 +long jarvis_dibs_ioctl(unsigned int cmd, void __user *uarg)
 +{
-+	unsigned long flags;
 +	int rc = 0;
 +
 +	switch (cmd) {
@@ -864,31 +1033,56 @@ new file mode 100644
 +	case JARVIS_IOC_DIBS_REG: {
 +		struct jarvis_dibs_reg reg;
 +		int slot = -1;
++		int i;
 +
 +		if (copy_from_user(&reg, uarg, sizeof(reg)))
 +			return -EFAULT;
++		if (reg.dmb_len == 0 || reg.dmb_len > JARVIS_DIBS_MAX_LEN)
++			return -EINVAL;
 +
-+		spin_lock_irqsave(&slots_lock, flags);
-+		for (int i = 0; i < JARVIS_DIBS_MAX_SLOTS; i++) {
++		mutex_lock(&dibs_mutex);
++		if (!active_dibs_dev || !active_dibs_dev->ops ||
++		    !active_dibs_dev->ops->register_dmb) {
++			mutex_unlock(&dibs_mutex);
++			return -ENODEV;
++		}
++
++		for (i = 0; i < JARVIS_DIBS_MAX_SLOTS; i++) {
 +			if (!slots[i].used) {
 +				slot = i;
-+				slots[i].used        = true;
-+				slots[i].dmb.dmb_tok = reg.dmb_tok;
-+				slots[i].dmb.dmb_len = reg.dmb_len;
 +				break;
 +			}
 +		}
-+		spin_unlock_irqrestore(&slots_lock, flags);
-+
-+		if (slot < 0)
++		if (slot < 0) {
++			mutex_unlock(&dibs_mutex);
 +			return -ENOSPC;
++		}
 +
-+		reg.slot = (u32)slot;
++		memset(&slots[slot], 0, sizeof(slots[slot]));
++		slots[slot].dmb.dmb_len = reg.dmb_len;
++		slots[slot].dmb.rgid    = active_dibs_dev->gid;
++
++		rc = active_dibs_dev->ops->register_dmb(active_dibs_dev,
++							&slots[slot].dmb,
++							&jarvis_dibs_client);
++		if (rc) {
++			memset(&slots[slot], 0, sizeof(slots[slot]));
++			mutex_unlock(&dibs_mutex);
++			return rc;
++		}
++
++		slots[slot].used = true;
++		slots[slot].dev  = active_dibs_dev;
++		reg.dmb_tok      = slots[slot].dmb.dmb_tok;
++		reg.slot         = (u32)slot;
++		mutex_unlock(&dibs_mutex);
++
 +		if (copy_to_user(uarg, &reg, sizeof(reg))) {
-+			/* Roll back slot allocation */
-+			spin_lock_irqsave(&slots_lock, flags);
-+			slots[slot].used = false;
-+			spin_unlock_irqrestore(&slots_lock, flags);
++			mutex_lock(&dibs_mutex);
++			if (slots[slot].used &&
++			    slots[slot].dmb.dmb_tok == reg.dmb_tok)
++				release_slot_locked(slot);
++			mutex_unlock(&dibs_mutex);
 +			return -EFAULT;
 +		}
 +
@@ -906,13 +1100,13 @@ new file mode 100644
 +		if (slot >= JARVIS_DIBS_MAX_SLOTS)
 +			return -EINVAL;
 +
-+		spin_lock_irqsave(&slots_lock, flags);
++		mutex_lock(&dibs_mutex);
 +		if (!slots[slot].used) {
-+			spin_unlock_irqrestore(&slots_lock, flags);
++			mutex_unlock(&dibs_mutex);
 +			return -ENOENT;
 +		}
-+		memset(&slots[slot], 0, sizeof(slots[slot]));
-+		spin_unlock_irqrestore(&slots_lock, flags);
++		release_slot_locked(slot);
++		mutex_unlock(&dibs_mutex);
 +
 +		pr_debug("unregistered slot %u\n", slot);
 +		break;
@@ -932,36 +1126,42 @@ new file mode 100644
 + * @len:   bytes to copy (must be ≤ slot dmb_len)
 + *
 + * Returns 0 on success, negative error code on failure.
-+ * Can be called from any context that may sleep (uses GFP_KERNEL internally).
++ * Sleeps on dibs_mutex; do not call from atomic context.
 + */
 +int jarvis_dibs_write_slot(unsigned int slot, const void *data, u32 len)
 +{
-+	unsigned long flags;
-+	void *cpu_addr;
-+	u32 dmb_len;
++	int rc = 0;
 +
 +	if (slot >= JARVIS_DIBS_MAX_SLOTS || !data || len == 0)
 +		return -EINVAL;
 +
-+	spin_lock_irqsave(&slots_lock, flags);
++	mutex_lock(&dibs_mutex);
 +	if (!slots[slot].used) {
-+		spin_unlock_irqrestore(&slots_lock, flags);
-+		return -ENOENT;
++		rc = -ENOENT;
++	} else if (!slots[slot].dmb.cpu_addr) {
++		rc = -ENXIO;
++	} else if (len > slots[slot].dmb.dmb_len) {
++		rc = -ENOSPC;
++	} else {
++		memcpy(slots[slot].dmb.cpu_addr, data, len);
 +	}
-+	cpu_addr = slots[slot].dmb.cpu_addr;
-+	dmb_len  = slots[slot].dmb.dmb_len;
-+	spin_unlock_irqrestore(&slots_lock, flags);
++	mutex_unlock(&dibs_mutex);
 +
-+	if (!cpu_addr)
-+		return -ENXIO;  /* buffer not yet physically mapped */
-+
-+	if (len > dmb_len)
-+		return -ENOSPC;
-+
-+	memcpy(cpu_addr, data, len);
-+	return 0;
++	return rc;
 +}
 +EXPORT_SYMBOL_GPL(jarvis_dibs_write_slot);
++
++void jarvis_dibs_release_all(void)
++{
++	int i;
++
++	mutex_lock(&dibs_mutex);
++	for (i = 0; i < JARVIS_DIBS_MAX_SLOTS; i++) {
++		if (slots[i].used)
++			release_slot_locked(i);
++	}
++	mutex_unlock(&dibs_mutex);
++}
 +
 +/* -----------------------------------------------------------------------
 + * Init / exit
@@ -971,7 +1171,10 @@ new file mode 100644
 +{
 +	int rc;
 +
++	mutex_lock(&dibs_mutex);
 +	memset(slots, 0, sizeof(slots));
++	active_dibs_dev = NULL;
++	mutex_unlock(&dibs_mutex);
 +
 +	rc = dibs_register_client(&jarvis_dibs_client);
 +	if (rc) {
@@ -986,14 +1189,18 @@ new file mode 100644
 +
 +void jarvis_dibs_exit(void)
 +{
++	jarvis_dibs_release_all();
 +	dibs_unregister_client(&jarvis_dibs_client);
++	mutex_lock(&dibs_mutex);
++	active_dibs_dev = NULL;
++	mutex_unlock(&dibs_mutex);
 +	pr_info("unregistered DIBS client\n");
 +}
 diff --git a/drivers/jarvis/jarvis_dibs.h b/drivers/jarvis/jarvis_dibs.h
 new file mode 100644
 --- /dev/null
 +++ b/drivers/jarvis/jarvis_dibs.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,34 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * JARVIS DIBS integration — internal interface between jarvis_core and jarvis_dibs
@@ -1007,6 +1214,7 @@ new file mode 100644
 +
 +int  jarvis_dibs_init(void);
 +void jarvis_dibs_exit(void);
++void jarvis_dibs_release_all(void);
 +long jarvis_dibs_ioctl(unsigned int cmd, void __user *uarg);
 +int  jarvis_dibs_write_slot(unsigned int slot, const void *data, u32 len);
 +
@@ -1014,14 +1222,15 @@ new file mode 100644
 +
 +static inline int  jarvis_dibs_init(void)  { return 0; }
 +static inline void jarvis_dibs_exit(void)  {}
++static inline void jarvis_dibs_release_all(void) {}
 +static inline long jarvis_dibs_ioctl(unsigned int cmd, void __user *uarg)
 +{
-+	return -ENOTSUPP;
++	return -EOPNOTSUPP;
 +}
 +static inline int  jarvis_dibs_write_slot(unsigned int slot,
 +					  const void *data, u32 len)
 +{
-+	return -ENOTSUPP;
++	return -EOPNOTSUPP;
 +}
 +
 +#endif /* CONFIG_JARVIS_DIBS */
@@ -1030,7 +1239,7 @@ diff --git a/drivers/jarvis/jarvis_keys.c b/drivers/jarvis/jarvis_keys.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/jarvis/jarvis_keys.c
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,286 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * JARVIS Secure Key Storage — kernel keyring integration
@@ -1105,6 +1314,9 @@ new file mode 100644
 +	const struct user_key_payload *payload;
 +	int rc;
 +
++	if (!id || !buf || buflen == 0)
++		return -EINVAL;
++
 +	if (!jarvis_keyring)
 +		return -ENXIO;
 +
@@ -1142,52 +1354,72 @@ new file mode 100644
 +	switch (cmd) {
 +
 +	case JARVIS_IOC_KEY_STORE: {
-+		struct jarvis_key_op op;
++		struct jarvis_key_op op = {};
 +		struct key *key;
 +		key_ref_t ref;
++		size_t data_len;
++		int rc = 0;
 +
 +		if (!capable(CAP_SYS_ADMIN))
 +			return -EPERM;
-+		if (copy_from_user(&op, uarg, sizeof(op)))
++		if (!jarvis_keyring)
++			return -ENXIO;
++		if (copy_from_user(&op, uarg, sizeof(op))) {
++			memzero_explicit(&op, sizeof(op));
 +			return -EFAULT;
++		}
 +
 +		op.id[sizeof(op.id) - 1]     = '\0';
 +		op.data[sizeof(op.data) - 1] = '\0';
 +
-+		if (strnlen(op.id, sizeof(op.id)) == 0)
-+			return -EINVAL;
++		if (strnlen(op.id, sizeof(op.id)) == 0) {
++			rc = -EINVAL;
++			goto out_store_zero;
++		}
++
++		data_len = strnlen(op.data, sizeof(op.data));
++		if (data_len == 0) {
++			rc = -EINVAL;
++			goto out_store_zero;
++		}
 +
 +		/* Update existing key if present, else add new */
 +		ref = keyring_search(make_key_ref(jarvis_keyring, 1),
 +				     &key_type_user, op.id, true);
 +		if (!IS_ERR(ref)) {
-+			key = key_ref_to_ptr(ref);
-+			key_update(ref, op.data, strnlen(op.data, sizeof(op.data)));
++			rc = key_update(ref, op.data, data_len);
 +			key_ref_put(ref);
++			if (rc)
++				goto out_store_zero;
 +		} else {
 +			key = key_alloc(&key_type_user, op.id,
 +					current_fsuid(), current_fsgid(),
 +					current_cred(),
 +					KEY_POS_ALL | KEY_USR_ALL,
 +					KEY_ALLOC_NOT_IN_QUOTA, NULL);
-+			if (IS_ERR(key))
-+				return PTR_ERR(key);
++			if (IS_ERR(key)) {
++				rc = PTR_ERR(key);
++				goto out_store_zero;
++			}
 +
-+			key_instantiate_and_link(key, op.data,
-+						 strnlen(op.data, sizeof(op.data)),
-+						 jarvis_keyring, NULL);
++			rc = key_instantiate_and_link(key, op.data, data_len,
++						      jarvis_keyring, NULL);
++			/* Release key_alloc()'s reference regardless of link result */
++			key_put(key);
++			if (rc)
++				goto out_store_zero;
 +		}
 +
-+		pr_info("stored key \"%s\" (%zu bytes)\n",
-+			op.id, strnlen(op.data, sizeof(op.data)));
-+		memzero_explicit(op.data, sizeof(op.data));
-+		return 0;
++		pr_info("stored key \"%s\" (%zu bytes)\n", op.id, data_len);
++out_store_zero:
++		memzero_explicit(&op, sizeof(op));
++		return rc;
 +	}
 +
 +	case JARVIS_IOC_KEY_GET: {
-+		struct jarvis_key_op op;
++		struct jarvis_key_op op = {};
 +		char buf[JARVIS_KEY_DATA_LEN] = {};
-+		int n;
++		int n, rc = 0;
 +
 +		/*
 +		 * Reading keys requires CAP_SYS_ADMIN.
@@ -1196,33 +1428,46 @@ new file mode 100644
 +		 */
 +		if (!capable(CAP_SYS_ADMIN))
 +			return -EPERM;
-+		if (copy_from_user(&op, uarg, sizeof(op)))
++		if (!jarvis_keyring)
++			return -ENXIO;
++		if (copy_from_user(&op, uarg, sizeof(op))) {
++			memzero_explicit(&op, sizeof(op));
 +			return -EFAULT;
++		}
 +
 +		op.id[sizeof(op.id) - 1] = '\0';
 +
 +		n = jarvis_key_lookup(op.id, buf, sizeof(buf));
-+		if (n < 0)
-+			return n;
++		if (n < 0) {
++			rc = n;
++			goto out_get_zero;
++		}
 +
 +		memcpy(op.data, buf, n);
 +		op.len = n;
-+		memzero_explicit(buf, sizeof(buf));
 +
-+		if (copy_to_user(uarg, &op, sizeof(op)))
-+			return -EFAULT;
++		if (copy_to_user(uarg, &op, sizeof(op))) {
++			rc = -EFAULT;
++			goto out_get_zero;
++		}
 +
 +		pr_info("retrieved key \"%s\" (%d bytes)\n", op.id, n);
-+		return 0;
++out_get_zero:
++		memzero_explicit(buf, sizeof(buf));
++		memzero_explicit(&op, sizeof(op));
++		return rc;
 +	}
 +
 +	case JARVIS_IOC_KEY_DEL: {
 +		char id[JARVIS_KEY_ID_LEN] = {};
 +		struct key *key;
 +		key_ref_t ref;
++		int rc;
 +
 +		if (!capable(CAP_SYS_ADMIN))
 +			return -EPERM;
++		if (!jarvis_keyring)
++			return -ENXIO;
 +		if (copy_from_user(id, uarg, sizeof(id) - 1))
 +			return -EFAULT;
 +
@@ -1232,8 +1477,10 @@ new file mode 100644
 +			return PTR_ERR(ref);
 +
 +		key = key_ref_to_ptr(ref);
-+		key_unlink(jarvis_keyring, key);
++		rc = key_unlink(jarvis_keyring, key);
 +		key_ref_put(ref);
++		if (rc)
++			return rc;
 +
 +		pr_info("deleted key \"%s\"\n", id);
 +		return 0;
@@ -1303,11 +1550,11 @@ new file mode 100644
 +static inline void jarvis_keys_exit(void)  {}
 +static inline long jarvis_keys_ioctl(unsigned int cmd, void __user *uarg)
 +{
-+	return -ENOTSUPP;
++	return -EOPNOTSUPP;
 +}
 +static inline int  jarvis_key_lookup(const char *id, char *buf, size_t buflen)
 +{
-+	return -ENOTSUPP;
++	return -EOPNOTSUPP;
 +}
 +
 +#endif /* CONFIG_JARVIS_KEYS */
@@ -1316,7 +1563,7 @@ diff --git a/drivers/jarvis/jarvis_policy.c b/drivers/jarvis/jarvis_policy.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/jarvis/jarvis_policy.c
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,597 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * JARVIS AI Action Security Policy Engine
@@ -1380,7 +1627,6 @@ new file mode 100644
 +#include <linux/jiffies.h>
 +#include <linux/sysfs.h>
 +#include <linux/device.h>
-+#include <linux/seq_buf.h>
 +
 +#include <uapi/linux/jarvis.h>
 +#include "jarvis_policy.h"
@@ -1528,6 +1774,12 @@ new file mode 100644
 +		return false; /* path not supplied, skip path-specific rules */
 +
 +	plen = strlen(prefix);
++	while (plen > 1 && prefix[plen - 1] == '/')
++		plen--;
++
++	if (plen == 1 && prefix[0] == '/')
++		return path[0] == '/';
++
 +	if (strncmp(path, prefix, plen) != 0)
 +		return false;
 +
@@ -1539,39 +1791,46 @@ new file mode 100644
 + * Rate limiter (simple token bucket, no floating point)
 + * --------------------------------------------------------------------- */
 +
-+static bool ratelimit_check(struct policy_rule *rule)
++static bool ratelimit_check(struct policy_rule *rule, unsigned long *flags_unused)
 +{
-+	unsigned long now, elapsed;
++	unsigned long now, elapsed, rflags;
++	u64 period_jiffies = 60ULL * HZ;
++	u64 prod;
 +	u32 new_tokens;
++
++	(void)flags_unused;
 +
 +	if (rule->ratelimit_per_min == 0)
 +		return true; /* unlimited */
 +
-+	spin_lock(&rule->rl_lock);
++	spin_lock_irqsave(&rule->rl_lock, rflags);
 +
 +	now     = jiffies;
 +	elapsed = now - rule->rl_last_refill;
 +
-+	/* Refill: ratelimit_per_min tokens per 60 seconds */
-+	if (elapsed >= 60 * HZ) {
++	/* Refill: ratelimit_per_min tokens per 60 seconds, preserving sub-token remainder */
++	if (elapsed >= period_jiffies) {
 +		rule->rl_tokens      = rule->ratelimit_per_min;
 +		rule->rl_last_refill = now;
 +	} else {
-+		/* Partial refill proportional to elapsed time */
-+		new_tokens = (u32)((u64)elapsed * rule->ratelimit_per_min / (60 * HZ));
++		prod = (u64)elapsed * rule->ratelimit_per_min;
++		new_tokens = (u32)(prod / period_jiffies);
 +		rule->rl_tokens = min(rule->rl_tokens + new_tokens,
 +				      rule->ratelimit_per_min);
-+		if (new_tokens > 0)
-+			rule->rl_last_refill = now;
++		if (new_tokens > 0) {
++			unsigned long step = (unsigned long)(((u64)new_tokens * period_jiffies) /
++							     rule->ratelimit_per_min);
++			rule->rl_last_refill += step ? step : elapsed;
++		}
 +	}
 +
 +	if (rule->rl_tokens > 0) {
 +		rule->rl_tokens--;
-+		spin_unlock(&rule->rl_lock);
++		spin_unlock_irqrestore(&rule->rl_lock, rflags);
 +		return true;
 +	}
 +
-+	spin_unlock(&rule->rl_lock);
++	spin_unlock_irqrestore(&rule->rl_lock, rflags);
 +	return false;
 +}
 +
@@ -1598,9 +1857,14 @@ new file mode 100644
 +			 enum jarvis_policy_tier *tier_out)
 +{
 +	struct policy_rule *rule;
-+	bool allowed = false;
++	enum jarvis_policy_tier resolved_tier = JARVIS_TIER_ELEVATED;
++	u32 rate_limit = 0;
++	unsigned long flags;
++	bool allowed = true;
++	bool matched_forbidden = false;
++	bool rate_limited = false;
 +
-+	read_lock(&policy_lock);
++	read_lock_irqsave(&policy_lock, flags);
 +
 +	list_for_each_entry(rule, &policy_list, node) {
 +		if (!pattern_match(rule->pattern, server, tool))
@@ -1608,31 +1872,36 @@ new file mode 100644
 +		if (!path_match(rule->path_prefix, path))
 +			continue;
 +
-+		*tier_out = rule->tier;
++		resolved_tier = rule->tier;
++		rate_limit = rule->ratelimit_per_min;
 +
 +		if (rule->tier == JARVIS_TIER_FORBIDDEN) {
-+			if (path && path[0])
-+				pr_info("FORBIDDEN: %s:%s path=%s\n",
-+					server, tool, path);
-+			else
-+				pr_info("FORBIDDEN: %s:%s\n", server, tool);
 +			allowed = false;
++			matched_forbidden = true;
 +		} else {
-+			allowed = ratelimit_check(rule);
-+			if (!allowed)
-+				pr_warn("rate-limited: %s:%s (tier=%u, limit=%u/min)\n",
-+					server, tool, rule->tier,
-+					rule->ratelimit_per_min);
++			allowed = ratelimit_check(rule, &flags);
++			rate_limited = !allowed;
 +		}
-+		goto out;
++		goto out_unlock;
 +	}
 +
-+	/* No rule matched — default to ELEVATED, allowed */
-+	*tier_out = JARVIS_TIER_ELEVATED;
-+	allowed   = true;
++out_unlock:
++	read_unlock_irqrestore(&policy_lock, flags);
 +
-+out:
-+	read_unlock(&policy_lock);
++	if (tier_out)
++		*tier_out = resolved_tier;
++
++	if (matched_forbidden) {
++		if (path && path[0])
++			pr_info_ratelimited("FORBIDDEN: %s:%s path=%s\n",
++					    server, tool, path);
++		else
++			pr_info_ratelimited("FORBIDDEN: %s:%s\n", server, tool);
++	} else if (rate_limited) {
++		pr_warn_ratelimited("rate-limited: %s:%s (tier=%u, limit=%u/min)\n",
++				    server, tool, resolved_tier, rate_limit);
++	}
++
 +	return allowed;
 +}
 +EXPORT_SYMBOL_GPL(jarvis_policy_check);
@@ -1643,6 +1912,8 @@ new file mode 100644
 +
 +long jarvis_policy_ioctl(unsigned int cmd, void __user *uarg)
 +{
++	unsigned long flags;
++
 +	switch (cmd) {
 +
 +	case JARVIS_IOC_POLICY_ADD: {
@@ -1660,17 +1931,9 @@ new file mode 100644
 +		if (!strchr(entry.pattern, ':'))
 +			return -EINVAL;
 +
-+		write_lock(&policy_lock);
-+		if (rule_count >= MAX_POLICY_RULES) {
-+			write_unlock(&policy_lock);
-+			return -ENOSPC;
-+		}
-+
-+		rule = kzalloc(sizeof(*rule), GFP_ATOMIC);
-+		if (!rule) {
-+			write_unlock(&policy_lock);
++		rule = kzalloc(sizeof(*rule), GFP_KERNEL);
++		if (!rule)
 +			return -ENOMEM;
-+		}
 +
 +		strscpy(rule->pattern, entry.pattern, sizeof(rule->pattern));
 +		strscpy(rule->path_prefix, entry.path_prefix,
@@ -1681,10 +1944,17 @@ new file mode 100644
 +		rule->rl_tokens      = entry.ratelimit_per_min;
 +		rule->rl_last_refill = jiffies;
 +
++		write_lock_irqsave(&policy_lock, flags);
++		if (rule_count >= MAX_POLICY_RULES) {
++			write_unlock_irqrestore(&policy_lock, flags);
++			kfree(rule);
++			return -ENOSPC;
++		}
++
 +		/* Insert at head (highest priority) */
 +		list_add(&rule->node, &policy_list);
 +		rule_count++;
-+		write_unlock(&policy_lock);
++		write_unlock_irqrestore(&policy_lock, flags);
 +
 +		pr_info("policy added: \"%s\" path=\"%s\" tier=%u rate=%u/min\n",
 +			entry.pattern, entry.path_prefix,
@@ -1702,7 +1972,7 @@ new file mode 100644
 +		if (copy_from_user(pattern, uarg, sizeof(pattern) - 1))
 +			return -EFAULT;
 +
-+		write_lock(&policy_lock);
++		write_lock_irqsave(&policy_lock, flags);
 +		list_for_each_entry_safe(rule, tmp, &policy_list, node) {
 +			if (strncmp(rule->pattern, pattern,
 +				    JARVIS_POLICY_PATTERN_LEN) == 0) {
@@ -1710,10 +1980,9 @@ new file mode 100644
 +				kfree(rule);
 +				rule_count--;
 +				found = true;
-+				break;
 +			}
 +		}
-+		write_unlock(&policy_lock);
++		write_unlock_irqrestore(&policy_lock, flags);
 +
 +		return found ? 0 : -ENOENT;
 +	}
@@ -1758,12 +2027,13 @@ new file mode 100644
 +				 struct device_attribute *attr, char *buf)
 +{
 +	struct policy_rule *rule;
++	unsigned long flags;
 +	ssize_t len = 0;
 +	static const char * const tier_names[] = {
 +		"safe", "elevated", "dangerous", "forbidden"
 +	};
 +
-+	read_lock(&policy_lock);
++	read_lock_irqsave(&policy_lock, flags);
 +	list_for_each_entry(rule, &policy_list, node) {
 +		const char *tier_str = (rule->tier < ARRAY_SIZE(tier_names))
 +					? tier_names[rule->tier] : "?";
@@ -1775,7 +2045,7 @@ new file mode 100644
 +		if (len >= PAGE_SIZE - 80)
 +			break;
 +	}
-+	read_unlock(&policy_lock);
++	read_unlock_irqrestore(&policy_lock, flags);
 +
 +	return len ?: sysfs_emit(buf, "(empty)\n");
 +}
@@ -1799,6 +2069,7 @@ new file mode 100644
 +{
 +	LIST_HEAD(defaults);
 +	struct policy_rule *rule, *tmp;
++	unsigned long flags;
 +	int i;
 +
 +	for (i = 0; i < ARRAY_SIZE(jarvis_default_policy); i++) {
@@ -1822,14 +2093,14 @@ new file mode 100644
 +	}
 +
 +	/* Publish a complete table; allocation failure preserves the old rules. */
-+	write_lock(&policy_lock);
++	write_lock_irqsave(&policy_lock, flags);
 +	list_for_each_entry_safe(rule, tmp, &policy_list, node) {
 +		list_del(&rule->node);
 +		kfree(rule);
 +	}
 +	list_splice_init(&defaults, &policy_list);
 +	rule_count = ARRAY_SIZE(jarvis_default_policy);
-+	write_unlock(&policy_lock);
++	write_unlock_irqrestore(&policy_lock, flags);
 +	return 0;
 +
 +free_defaults:
@@ -1844,6 +2115,25 @@ new file mode 100644
 + * Init / exit
 + * --------------------------------------------------------------------- */
 +
++int jarvis_policy_sysfs_init(struct device *parent_dev)
++{
++	unsigned long flags;
++	unsigned int count;
++	int rc;
++
++	rc = sysfs_create_group(&parent_dev->kobj, &jarvis_policy_attr_group);
++	if (rc) {
++		pr_err("failed to create policy sysfs group: %d\n", rc);
++		return rc;
++	}
++
++	read_lock_irqsave(&policy_lock, flags);
++	count = rule_count;
++	read_unlock_irqrestore(&policy_lock, flags);
++	pr_info("policy engine ready (%u rules)\n", count);
++	return 0;
++}
++
 +int jarvis_policy_init(struct device *parent_dev)
 +{
 +	int rc;
@@ -1852,33 +2142,30 @@ new file mode 100644
 +	if (rc)
 +		return rc;
 +
-+	rc = sysfs_create_group(&parent_dev->kobj, &jarvis_policy_attr_group);
-+	if (rc)
-+		pr_err("failed to create policy sysfs group: %d\n", rc);
-+	else
-+		pr_info("policy engine ready (%u rules)\n", rule_count);
-+	return rc;
++	return jarvis_policy_sysfs_init(parent_dev);
 +}
 +
 +void jarvis_policy_exit(struct device *parent_dev)
 +{
 +	struct policy_rule *rule, *tmp;
++	unsigned long flags;
 +
-+	sysfs_remove_group(&parent_dev->kobj, &jarvis_policy_attr_group);
++	if (parent_dev)
++		sysfs_remove_group(&parent_dev->kobj, &jarvis_policy_attr_group);
 +
-+	write_lock(&policy_lock);
++	write_lock_irqsave(&policy_lock, flags);
 +	list_for_each_entry_safe(rule, tmp, &policy_list, node) {
 +		list_del(&rule->node);
 +		kfree(rule);
 +	}
 +	rule_count = 0;
-+	write_unlock(&policy_lock);
++	write_unlock_irqrestore(&policy_lock, flags);
 +}
 diff --git a/drivers/jarvis/jarvis_policy.h b/drivers/jarvis/jarvis_policy.h
 new file mode 100644
 --- /dev/null
 +++ b/drivers/jarvis/jarvis_policy.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,38 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _JARVIS_POLICY_H
 +#define _JARVIS_POLICY_H
@@ -1892,6 +2179,7 @@ new file mode 100644
 +			 enum jarvis_policy_tier *tier_out);
 +long jarvis_policy_ioctl(unsigned int cmd, void __user *uarg);
 +int  jarvis_policy_load_defaults(void);
++int  jarvis_policy_sysfs_init(struct device *parent_dev);
 +int  jarvis_policy_init(struct device *parent_dev);
 +void jarvis_policy_exit(struct device *parent_dev);
 +
@@ -1901,14 +2189,16 @@ new file mode 100644
 +					const char *path,
 +					enum jarvis_policy_tier *tier_out)
 +{
-+	*tier_out = JARVIS_TIER_ELEVATED;
++	if (tier_out)
++		*tier_out = JARVIS_TIER_ELEVATED;
 +	return true; /* permissive when policy module not built */
 +}
 +static inline long jarvis_policy_ioctl(unsigned int cmd, void __user *uarg)
 +{
-+	return -ENOTSUPP;
++	return -EOPNOTSUPP;
 +}
 +static inline int  jarvis_policy_load_defaults(void)      { return 0; }
++static inline int  jarvis_policy_sysfs_init(struct device *d) { return 0; }
 +static inline int  jarvis_policy_init(struct device *d)   { return 0; }
 +static inline void jarvis_policy_exit(struct device *d)   {}
 +
@@ -1918,7 +2208,7 @@ diff --git a/drivers/jarvis/jarvis_sysmon.c b/drivers/jarvis/jarvis_sysmon.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/jarvis/jarvis_sysmon.c
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,240 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * JARVIS System Monitor sub-module
@@ -1954,9 +2244,9 @@ new file mode 100644
 +#include <linux/mm.h>
 +#include <linux/sched/loadavg.h>
 +#include <linux/cpumask.h>
++#include <linux/swap.h>
 +#include <linux/thermal.h>
 +#include <linux/uaccess.h>
-+#include <linux/seq_buf.h>
 +
 +#include <uapi/linux/jarvis.h>
 +#include "jarvis_sysmon.h"
@@ -1974,17 +2264,27 @@ new file mode 100644
 +
 +static void sample_memory(struct jarvis_sysmon *s)
 +{
-+	struct sysinfo si;
++	struct sysinfo si = {};
++	long avail_pages;
++	long free_swap;
++
 +	si_meminfo(&si);
++	avail_pages = si_mem_available();
++	free_swap = get_nr_swap_pages();
 +
 +	/* si.mem_unit bytes per page unit */
 +	s->mem_total_mb = ((u64)si.totalram * si.mem_unit) >> 20;
 +	s->mem_free_mb  = ((u64)si.freeram  * si.mem_unit) >> 20;
-+	s->swap_total_mb = ((u64)si.totalswap * si.mem_unit) >> 20;
-+	s->swap_free_mb  = ((u64)si.freeswap  * si.mem_unit) >> 20;
++	/* total_swap_pages/si_swapinfo() are not exported to modules; keep 0 cleanly */
++	s->swap_total_mb = 0;
++	s->swap_free_mb  = free_swap > 0
++			   ? ((u64)free_swap * PAGE_SIZE) >> 20
++			   : 0;
 +
 +	/* mem_avail ≈ free + reclaimable page-cache (stable since 4.1) */
-+	s->mem_avail_mb = (si_mem_available() * PAGE_SIZE) >> 20;
++	s->mem_avail_mb = avail_pages > 0
++			  ? ((u64)avail_pages * PAGE_SIZE) >> 20
++			  : s->mem_free_mb;
 +}
 +
 +static void sample_thermal(struct jarvis_sysmon *s)
@@ -1994,12 +2294,15 @@ new file mode 100644
 +	 * thermal_zone_get_zone_by_name() is the stable exported API for
 +	 * looking up a registered zone by its type string. There is no
 +	 * exported iterator for all zones from a module; probe well-known
-+	 * x86 zone names instead. Zones not present return ERR_PTR(-ENODEV).
++	 * x86 zone names (including Alder/Raptor Lake ACPI zones).
++	 * Zones not present return ERR_PTR(-ENODEV).
 +	 */
 +	static const char * const known_zones[] = {
-+		"x86_pkg_temp", "acpitz", "k10temp", "coretemp",
++		"x86_pkg_temp", "TCPU", "SEN1", "TCPU_PCI",
++		"acpitz", "INT3400 Thermal", "k10temp", "coretemp",
++		"pch_alderlake", "pch_raptorlake",
 +		"pch_skylake", "pch_cannonlake", "pch_cometlake",
-+		"INT3400 Thermal", "B0D4", "B0D3",
++		"B0D4", "B0D3", "iwlwifi_1", "nvme",
 +		NULL
 +	};
 +	struct thermal_zone_device *tz;
@@ -2051,8 +2354,9 @@ new file mode 100644
 +static ssize_t cpu_load_show(struct device *dev,
 +			     struct device_attribute *attr, char *buf)
 +{
-+	struct jarvis_sysmon s;
-+	jarvis_sysmon_sample(&s);
++	struct jarvis_sysmon s = {};
++
++	sample_cpu(&s);
 +	return sysfs_emit(buf, "%u\n", s.cpu_load_1min);
 +}
 +static DEVICE_ATTR_RO(cpu_load);
@@ -2067,8 +2371,9 @@ new file mode 100644
 +static ssize_t mem_total_show(struct device *dev,
 +			      struct device_attribute *attr, char *buf)
 +{
-+	struct jarvis_sysmon s;
-+	jarvis_sysmon_sample(&s);
++	struct jarvis_sysmon s = {};
++
++	sample_memory(&s);
 +	return sysfs_emit(buf, "%llu\n", s.mem_total_mb);
 +}
 +static DEVICE_ATTR_RO(mem_total);
@@ -2076,8 +2381,9 @@ new file mode 100644
 +static ssize_t mem_avail_show(struct device *dev,
 +			      struct device_attribute *attr, char *buf)
 +{
-+	struct jarvis_sysmon s;
-+	jarvis_sysmon_sample(&s);
++	struct jarvis_sysmon s = {};
++
++	sample_memory(&s);
 +	return sysfs_emit(buf, "%llu\n", s.mem_avail_mb);
 +}
 +static DEVICE_ATTR_RO(mem_avail);
@@ -2085,11 +2391,11 @@ new file mode 100644
 +static ssize_t thermal_show(struct device *dev,
 +			    struct device_attribute *attr, char *buf)
 +{
-+	struct jarvis_sysmon s;
++	struct jarvis_sysmon s = {};
 +	ssize_t len = 0;
 +	int i;
 +
-+	jarvis_sysmon_sample(&s);
++	sample_thermal(&s);
 +	for (i = 0; i < (int)s.thermal_count && i < JARVIS_THERMAL_MAX_ZONES; i++)
 +		len += sysfs_emit_at(buf, len, "%d ", s.thermal_celsius[i]);
 +	if (len > 0)
@@ -2103,8 +2409,9 @@ new file mode 100644
 +static ssize_t thermal_crit_show(struct device *dev,
 +				 struct device_attribute *attr, char *buf)
 +{
-+	struct jarvis_sysmon s;
-+	jarvis_sysmon_sample(&s);
++	struct jarvis_sysmon s = {};
++
++	sample_thermal(&s);
 +	return sysfs_emit(buf, "%d\n", s.thermal_crit_c);
 +}
 +static DEVICE_ATTR_RO(thermal_crit);
@@ -2175,7 +2482,7 @@ diff --git a/include/linux/jarvis.h b/include/linux/jarvis.h
 new file mode 100644
 --- /dev/null
 +++ b/include/linux/jarvis.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,81 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * linux/jarvis.h — in-kernel API for the JARVIS AI integration driver
@@ -2225,9 +2532,25 @@ new file mode 100644
 +static inline bool jarvis_policy_check(const char *server, const char *tool,
 +				       const char *path,
 +				       enum jarvis_policy_tier *tier_out)
-+{ return true; }
++{
++	if (tier_out)
++		*tier_out = JARVIS_TIER_ELEVATED;
++	return true;
++}
 +
 +#endif /* IS_ENABLED(CONFIG_JARVIS_POLICY) */
++
++#if IS_ENABLED(CONFIG_JARVIS_DIBS)
++
++int jarvis_dibs_write_slot(unsigned int slot, const void *data, u32 len);
++
++#else
++
++static inline int jarvis_dibs_write_slot(unsigned int slot, const void *data,
++					 u32 len)
++{ return -EOPNOTSUPP; }
++
++#endif /* IS_ENABLED(CONFIG_JARVIS_DIBS) */
 +
 +#if IS_ENABLED(CONFIG_JARVIS_KEYS)
 +

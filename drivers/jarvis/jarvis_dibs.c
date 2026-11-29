@@ -25,7 +25,7 @@
 
 #include <linux/module.h>
 #include <linux/slab.h>
-#include <linux/spinlock.h>
+#include <linux/mutex.h>
 #include <linux/dibs.h>
 #include <linux/uaccess.h>
 
@@ -33,14 +33,29 @@
 #include "jarvis_dibs.h"
 
 #define JARVIS_DIBS_MAX_SLOTS   8
+#define JARVIS_DIBS_MAX_LEN     (16U * 1024U * 1024U)
 
 struct jarvis_dmb_slot {
 	bool             used;
+	struct dibs_dev *dev;
 	struct dibs_dmb  dmb;
 };
 
 static struct jarvis_dmb_slot slots[JARVIS_DIBS_MAX_SLOTS];
-static DEFINE_SPINLOCK(slots_lock);
+static struct dibs_dev *active_dibs_dev;
+static DEFINE_MUTEX(dibs_mutex);
+static struct dibs_client jarvis_dibs_client;
+
+static void release_slot_locked(int slot)
+{
+	struct dibs_dev *dev = slots[slot].dev;
+
+	if (slots[slot].used && dev && slots[slot].dmb.cpu_addr &&
+	    dev->ops && dev->ops->unregister_dmb) {
+		dev->ops->unregister_dmb(dev, &slots[slot].dmb);
+	}
+	memset(&slots[slot], 0, sizeof(slots[slot]));
+}
 
 /* -----------------------------------------------------------------------
  * DIBS client callbacks
@@ -48,12 +63,28 @@ static DEFINE_SPINLOCK(slots_lock);
 
 static void jarvis_dibs_add_dev(struct dibs_dev *dibs)
 {
+	mutex_lock(&dibs_mutex);
+	if (!active_dibs_dev)
+		active_dibs_dev = dibs;
+	mutex_unlock(&dibs_mutex);
+
 	pr_debug("DIBS device added: fabric 0x%04x\n",
 		 dibs->ops->get_fabric_id(dibs));
 }
 
 static void jarvis_dibs_del_dev(struct dibs_dev *dibs)
 {
+	int i;
+
+	mutex_lock(&dibs_mutex);
+	for (i = 0; i < JARVIS_DIBS_MAX_SLOTS; i++) {
+		if (slots[i].used && slots[i].dev == dibs)
+			release_slot_locked(i);
+	}
+	if (active_dibs_dev == dibs)
+		active_dibs_dev = NULL;
+	mutex_unlock(&dibs_mutex);
+
 	pr_debug("DIBS device removed\n");
 }
 
@@ -73,7 +104,6 @@ static struct dibs_client jarvis_dibs_client = {
 
 long jarvis_dibs_ioctl(unsigned int cmd, void __user *uarg)
 {
-	unsigned long flags;
 	int rc = 0;
 
 	switch (cmd) {
@@ -81,31 +111,56 @@ long jarvis_dibs_ioctl(unsigned int cmd, void __user *uarg)
 	case JARVIS_IOC_DIBS_REG: {
 		struct jarvis_dibs_reg reg;
 		int slot = -1;
+		int i;
 
 		if (copy_from_user(&reg, uarg, sizeof(reg)))
 			return -EFAULT;
+		if (reg.dmb_len == 0 || reg.dmb_len > JARVIS_DIBS_MAX_LEN)
+			return -EINVAL;
 
-		spin_lock_irqsave(&slots_lock, flags);
-		for (int i = 0; i < JARVIS_DIBS_MAX_SLOTS; i++) {
+		mutex_lock(&dibs_mutex);
+		if (!active_dibs_dev || !active_dibs_dev->ops ||
+		    !active_dibs_dev->ops->register_dmb) {
+			mutex_unlock(&dibs_mutex);
+			return -ENODEV;
+		}
+
+		for (i = 0; i < JARVIS_DIBS_MAX_SLOTS; i++) {
 			if (!slots[i].used) {
 				slot = i;
-				slots[i].used        = true;
-				slots[i].dmb.dmb_tok = reg.dmb_tok;
-				slots[i].dmb.dmb_len = reg.dmb_len;
 				break;
 			}
 		}
-		spin_unlock_irqrestore(&slots_lock, flags);
-
-		if (slot < 0)
+		if (slot < 0) {
+			mutex_unlock(&dibs_mutex);
 			return -ENOSPC;
+		}
 
-		reg.slot = (u32)slot;
+		memset(&slots[slot], 0, sizeof(slots[slot]));
+		slots[slot].dmb.dmb_len = reg.dmb_len;
+		slots[slot].dmb.rgid    = active_dibs_dev->gid;
+
+		rc = active_dibs_dev->ops->register_dmb(active_dibs_dev,
+							&slots[slot].dmb,
+							&jarvis_dibs_client);
+		if (rc) {
+			memset(&slots[slot], 0, sizeof(slots[slot]));
+			mutex_unlock(&dibs_mutex);
+			return rc;
+		}
+
+		slots[slot].used = true;
+		slots[slot].dev  = active_dibs_dev;
+		reg.dmb_tok      = slots[slot].dmb.dmb_tok;
+		reg.slot         = (u32)slot;
+		mutex_unlock(&dibs_mutex);
+
 		if (copy_to_user(uarg, &reg, sizeof(reg))) {
-			/* Roll back slot allocation */
-			spin_lock_irqsave(&slots_lock, flags);
-			slots[slot].used = false;
-			spin_unlock_irqrestore(&slots_lock, flags);
+			mutex_lock(&dibs_mutex);
+			if (slots[slot].used &&
+			    slots[slot].dmb.dmb_tok == reg.dmb_tok)
+				release_slot_locked(slot);
+			mutex_unlock(&dibs_mutex);
 			return -EFAULT;
 		}
 
@@ -123,13 +178,13 @@ long jarvis_dibs_ioctl(unsigned int cmd, void __user *uarg)
 		if (slot >= JARVIS_DIBS_MAX_SLOTS)
 			return -EINVAL;
 
-		spin_lock_irqsave(&slots_lock, flags);
+		mutex_lock(&dibs_mutex);
 		if (!slots[slot].used) {
-			spin_unlock_irqrestore(&slots_lock, flags);
+			mutex_unlock(&dibs_mutex);
 			return -ENOENT;
 		}
-		memset(&slots[slot], 0, sizeof(slots[slot]));
-		spin_unlock_irqrestore(&slots_lock, flags);
+		release_slot_locked(slot);
+		mutex_unlock(&dibs_mutex);
 
 		pr_debug("unregistered slot %u\n", slot);
 		break;
@@ -149,36 +204,42 @@ long jarvis_dibs_ioctl(unsigned int cmd, void __user *uarg)
  * @len:   bytes to copy (must be ≤ slot dmb_len)
  *
  * Returns 0 on success, negative error code on failure.
- * Can be called from any context that may sleep (uses GFP_KERNEL internally).
+ * Sleeps on dibs_mutex; do not call from atomic context.
  */
 int jarvis_dibs_write_slot(unsigned int slot, const void *data, u32 len)
 {
-	unsigned long flags;
-	void *cpu_addr;
-	u32 dmb_len;
+	int rc = 0;
 
 	if (slot >= JARVIS_DIBS_MAX_SLOTS || !data || len == 0)
 		return -EINVAL;
 
-	spin_lock_irqsave(&slots_lock, flags);
+	mutex_lock(&dibs_mutex);
 	if (!slots[slot].used) {
-		spin_unlock_irqrestore(&slots_lock, flags);
-		return -ENOENT;
+		rc = -ENOENT;
+	} else if (!slots[slot].dmb.cpu_addr) {
+		rc = -ENXIO;
+	} else if (len > slots[slot].dmb.dmb_len) {
+		rc = -ENOSPC;
+	} else {
+		memcpy(slots[slot].dmb.cpu_addr, data, len);
 	}
-	cpu_addr = slots[slot].dmb.cpu_addr;
-	dmb_len  = slots[slot].dmb.dmb_len;
-	spin_unlock_irqrestore(&slots_lock, flags);
+	mutex_unlock(&dibs_mutex);
 
-	if (!cpu_addr)
-		return -ENXIO;  /* buffer not yet physically mapped */
-
-	if (len > dmb_len)
-		return -ENOSPC;
-
-	memcpy(cpu_addr, data, len);
-	return 0;
+	return rc;
 }
 EXPORT_SYMBOL_GPL(jarvis_dibs_write_slot);
+
+void jarvis_dibs_release_all(void)
+{
+	int i;
+
+	mutex_lock(&dibs_mutex);
+	for (i = 0; i < JARVIS_DIBS_MAX_SLOTS; i++) {
+		if (slots[i].used)
+			release_slot_locked(i);
+	}
+	mutex_unlock(&dibs_mutex);
+}
 
 /* -----------------------------------------------------------------------
  * Init / exit
@@ -188,7 +249,10 @@ int jarvis_dibs_init(void)
 {
 	int rc;
 
+	mutex_lock(&dibs_mutex);
 	memset(slots, 0, sizeof(slots));
+	active_dibs_dev = NULL;
+	mutex_unlock(&dibs_mutex);
 
 	rc = dibs_register_client(&jarvis_dibs_client);
 	if (rc) {
@@ -203,6 +267,10 @@ int jarvis_dibs_init(void)
 
 void jarvis_dibs_exit(void)
 {
+	jarvis_dibs_release_all();
 	dibs_unregister_client(&jarvis_dibs_client);
+	mutex_lock(&dibs_mutex);
+	active_dibs_dev = NULL;
+	mutex_unlock(&dibs_mutex);
 	pr_info("unregistered DIBS client\n");
 }

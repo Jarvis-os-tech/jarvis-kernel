@@ -238,6 +238,115 @@ int main(void) {
             printf("[POLICY] scoped deny added, enforced and removed\n");
         }
 
+        /* Concurrent open must work for telemetry/policy without stealing broker */
+        int probe_fd = open("/dev/jarvis", O_RDONLY);
+        if (probe_fd < 0) {
+            fprintf(stderr, "[FAIL] concurrent open(/dev/jarvis): %s\n", strerror(errno));
+            failures++;
+        } else {
+            struct jarvis_status pst = {};
+            if (ioctl(probe_fd, JARVIS_IOC_STATUS, &pst) != 0) {
+                fprintf(stderr, "[FAIL] probe JARVIS_IOC_STATUS: %s\n", strerror(errno));
+                failures++;
+            }
+            close(probe_fd);
+        }
+
+        /* Claim exclusive broker ownership via SET_STATE + SET_PROVIDER + SET_MODEL */
+        __u32 dstate = JARVIS_STATE_IDLE;
+        __u32 dprov  = JARVIS_PROVIDER_CLAUDE;
+        char dmodel[JARVIS_MODEL_NAME_LEN] = "jarvis-kvm-test";
+        if (ioctl(jfd, JARVIS_IOC_SET_STATE, &dstate) != 0 ||
+            ioctl(jfd, JARVIS_IOC_SET_PROVIDER, &dprov) != 0 ||
+            ioctl(jfd, JARVIS_IOC_SET_MODEL, dmodel) != 0) {
+            fprintf(stderr, "[FAIL] broker state/provider/model setup: %s\n", strerror(errno));
+            failures++;
+        } else {
+            struct jarvis_status st2 = {};
+            int second_fd = open("/dev/jarvis", O_RDWR);
+            if (ioctl(jfd, JARVIS_IOC_STATUS, &st2) != 0 ||
+                st2.state != JARVIS_STATE_IDLE ||
+                strcmp((const char *)st2.provider_name, "claude") != 0 ||
+                st2.model_loaded != 1) {
+                fprintf(stderr, "[FAIL] status mismatch state=%u prov=%s loaded=%u\n",
+                        st2.state, st2.provider_name, st2.model_loaded);
+                failures++;
+            } else {
+                printf("[BROKER] state=%u provider=%s model=%s\n",
+                       st2.state, st2.provider_name, st2.model_name);
+            }
+
+            if (second_fd < 0) {
+                fprintf(stderr, "[FAIL] concurrent policy fd open failed: %s\n", strerror(errno));
+                failures++;
+            } else {
+                struct jarvis_policy_check p2 = {
+                    .server = "FileSystemMCP", .tool = "read_file",
+                };
+                __u32 steal = JARVIS_STATE_PROCESSING;
+                if (ioctl(second_fd, JARVIS_IOC_POLICY_CHECK, &p2) != 0 || !p2.allowed) {
+                    fprintf(stderr, "[FAIL] concurrent policy check failed\n");
+                    failures++;
+                }
+                if (ioctl(second_fd, JARVIS_IOC_SET_STATE, &steal) == 0 || errno != EBUSY) {
+                    fprintf(stderr, "[FAIL] secondary fd was not blocked from daemon claim (errno=%d)\n", errno);
+                    failures++;
+                } else {
+                    printf("[BROKER] exclusive claim enforced (-EBUSY on second fd)\n");
+                }
+                close(second_fd);
+            }
+
+            /* O_NONBLOCK read on empty queue must return -EAGAIN cleanly */
+            int flags = fcntl(jfd, F_GETFL, 0);
+            struct jarvis_query qbuf;
+            if (flags >= 0 && fcntl(jfd, F_SETFL, flags | O_NONBLOCK) == 0) {
+                ssize_t nr = read(jfd, &qbuf, sizeof(qbuf));
+                if (nr >= 0 || errno != EAGAIN) {
+                    fprintf(stderr, "[FAIL] O_NONBLOCK empty read returned %zd (errno=%d)\n", nr, errno);
+                    failures++;
+                }
+                fcntl(jfd, F_SETFL, flags);
+            }
+        }
+
+        /* Verify kernel keyring store/get/del without refcount leaks */
+        struct jarvis_key_op kop = {};
+        snprintf((char *)kop.id, sizeof(kop.id), "kvm-test-key");
+        snprintf((char *)kop.data, sizeof(kop.data), "secret-value-1");
+        if (ioctl(jfd, JARVIS_IOC_KEY_STORE, &kop) != 0) {
+            fprintf(stderr, "[FAIL] JARVIS_IOC_KEY_STORE: %s\n", strerror(errno));
+            failures++;
+        } else {
+            struct jarvis_key_op kget = {};
+            snprintf((char *)kget.id, sizeof(kget.id), "kvm-test-key");
+            if (ioctl(jfd, JARVIS_IOC_KEY_GET, &kget) != 0 ||
+                strcmp((const char *)kget.data, "secret-value-1") != 0 ||
+                ioctl(jfd, JARVIS_IOC_KEY_DEL, kget.id) != 0 ||
+                ioctl(jfd, JARVIS_IOC_KEY_GET, &kget) == 0) {
+                fprintf(stderr, "[FAIL] key store/get/del lifecycle failed\n");
+                failures++;
+            } else {
+                printf("[KEYS]  store/get/delete verified\n");
+            }
+        }
+
+        /* Trailing-slash path_prefix matching and multi-rule delete */
+        struct jarvis_policy_entry slash_rule = {
+            .pattern = "EchoMCP:slash", .path_prefix = "/tmp/slash/",
+            .tier = JARVIS_TIER_FORBIDDEN,
+        };
+        struct jarvis_policy_check slash_chk = {
+            .server = "EchoMCP", .tool = "slash", .path = "/tmp/slash/file",
+        };
+        if (ioctl(jfd, JARVIS_IOC_POLICY_ADD, &slash_rule) ||
+            ioctl(jfd, JARVIS_IOC_POLICY_CHECK, &slash_chk) ||
+            slash_chk.tier != JARVIS_TIER_FORBIDDEN || slash_chk.allowed ||
+            ioctl(jfd, JARVIS_IOC_POLICY_DEL, slash_rule.pattern)) {
+            fprintf(stderr, "[FAIL] trailing-slash policy check failed\n");
+            failures++;
+        }
+
         failures += regression_checks(jfd);
         close(jfd);
     }

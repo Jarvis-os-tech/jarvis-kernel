@@ -22,7 +22,7 @@ config JARVIS
 config JARVIS_DIBS
 	bool "JARVIS zero-copy DIBS shared-memory integration"
 	depends on JARVIS
-	depends on DIBS
+	depends on DIBS = y || JARVIS = m
 	default y
 	help
 	  Register the JARVIS driver as a DIBS (Direct Internal Buffer Sharing)

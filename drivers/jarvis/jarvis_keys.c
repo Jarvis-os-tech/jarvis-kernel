@@ -72,6 +72,9 @@ int jarvis_key_lookup(const char *id, char *buf, size_t buflen)
 	const struct user_key_payload *payload;
 	int rc;
 
+	if (!id || !buf || buflen == 0)
+		return -EINVAL;
+
 	if (!jarvis_keyring)
 		return -ENXIO;
 
@@ -109,52 +112,72 @@ long jarvis_keys_ioctl(unsigned int cmd, void __user *uarg)
 	switch (cmd) {
 
 	case JARVIS_IOC_KEY_STORE: {
-		struct jarvis_key_op op;
+		struct jarvis_key_op op = {};
 		struct key *key;
 		key_ref_t ref;
+		size_t data_len;
+		int rc = 0;
 
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
-		if (copy_from_user(&op, uarg, sizeof(op)))
+		if (!jarvis_keyring)
+			return -ENXIO;
+		if (copy_from_user(&op, uarg, sizeof(op))) {
+			memzero_explicit(&op, sizeof(op));
 			return -EFAULT;
+		}
 
 		op.id[sizeof(op.id) - 1]     = '\0';
 		op.data[sizeof(op.data) - 1] = '\0';
 
-		if (strnlen(op.id, sizeof(op.id)) == 0)
-			return -EINVAL;
+		if (strnlen(op.id, sizeof(op.id)) == 0) {
+			rc = -EINVAL;
+			goto out_store_zero;
+		}
+
+		data_len = strnlen(op.data, sizeof(op.data));
+		if (data_len == 0) {
+			rc = -EINVAL;
+			goto out_store_zero;
+		}
 
 		/* Update existing key if present, else add new */
 		ref = keyring_search(make_key_ref(jarvis_keyring, 1),
 				     &key_type_user, op.id, true);
 		if (!IS_ERR(ref)) {
-			key = key_ref_to_ptr(ref);
-			key_update(ref, op.data, strnlen(op.data, sizeof(op.data)));
+			rc = key_update(ref, op.data, data_len);
 			key_ref_put(ref);
+			if (rc)
+				goto out_store_zero;
 		} else {
 			key = key_alloc(&key_type_user, op.id,
 					current_fsuid(), current_fsgid(),
 					current_cred(),
 					KEY_POS_ALL | KEY_USR_ALL,
 					KEY_ALLOC_NOT_IN_QUOTA, NULL);
-			if (IS_ERR(key))
-				return PTR_ERR(key);
+			if (IS_ERR(key)) {
+				rc = PTR_ERR(key);
+				goto out_store_zero;
+			}
 
-			key_instantiate_and_link(key, op.data,
-						 strnlen(op.data, sizeof(op.data)),
-						 jarvis_keyring, NULL);
+			rc = key_instantiate_and_link(key, op.data, data_len,
+						      jarvis_keyring, NULL);
+			/* Release key_alloc()'s reference regardless of link result */
+			key_put(key);
+			if (rc)
+				goto out_store_zero;
 		}
 
-		pr_info("stored key \"%s\" (%zu bytes)\n",
-			op.id, strnlen(op.data, sizeof(op.data)));
-		memzero_explicit(op.data, sizeof(op.data));
-		return 0;
+		pr_info("stored key \"%s\" (%zu bytes)\n", op.id, data_len);
+out_store_zero:
+		memzero_explicit(&op, sizeof(op));
+		return rc;
 	}
 
 	case JARVIS_IOC_KEY_GET: {
-		struct jarvis_key_op op;
+		struct jarvis_key_op op = {};
 		char buf[JARVIS_KEY_DATA_LEN] = {};
-		int n;
+		int n, rc = 0;
 
 		/*
 		 * Reading keys requires CAP_SYS_ADMIN.
@@ -163,33 +186,46 @@ long jarvis_keys_ioctl(unsigned int cmd, void __user *uarg)
 		 */
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
-		if (copy_from_user(&op, uarg, sizeof(op)))
+		if (!jarvis_keyring)
+			return -ENXIO;
+		if (copy_from_user(&op, uarg, sizeof(op))) {
+			memzero_explicit(&op, sizeof(op));
 			return -EFAULT;
+		}
 
 		op.id[sizeof(op.id) - 1] = '\0';
 
 		n = jarvis_key_lookup(op.id, buf, sizeof(buf));
-		if (n < 0)
-			return n;
+		if (n < 0) {
+			rc = n;
+			goto out_get_zero;
+		}
 
 		memcpy(op.data, buf, n);
 		op.len = n;
-		memzero_explicit(buf, sizeof(buf));
 
-		if (copy_to_user(uarg, &op, sizeof(op)))
-			return -EFAULT;
+		if (copy_to_user(uarg, &op, sizeof(op))) {
+			rc = -EFAULT;
+			goto out_get_zero;
+		}
 
 		pr_info("retrieved key \"%s\" (%d bytes)\n", op.id, n);
-		return 0;
+out_get_zero:
+		memzero_explicit(buf, sizeof(buf));
+		memzero_explicit(&op, sizeof(op));
+		return rc;
 	}
 
 	case JARVIS_IOC_KEY_DEL: {
 		char id[JARVIS_KEY_ID_LEN] = {};
 		struct key *key;
 		key_ref_t ref;
+		int rc;
 
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
+		if (!jarvis_keyring)
+			return -ENXIO;
 		if (copy_from_user(id, uarg, sizeof(id) - 1))
 			return -EFAULT;
 
@@ -199,8 +235,10 @@ long jarvis_keys_ioctl(unsigned int cmd, void __user *uarg)
 			return PTR_ERR(ref);
 
 		key = key_ref_to_ptr(ref);
-		key_unlink(jarvis_keyring, key);
+		rc = key_unlink(jarvis_keyring, key);
 		key_ref_put(ref);
+		if (rc)
+			return rc;
 
 		pr_info("deleted key \"%s\"\n", id);
 		return 0;

@@ -11,6 +11,7 @@
 
 int  jarvis_dibs_init(void);
 void jarvis_dibs_exit(void);
+void jarvis_dibs_release_all(void);
 long jarvis_dibs_ioctl(unsigned int cmd, void __user *uarg);
 int  jarvis_dibs_write_slot(unsigned int slot, const void *data, u32 len);
 
@@ -18,14 +19,15 @@ int  jarvis_dibs_write_slot(unsigned int slot, const void *data, u32 len);
 
 static inline int  jarvis_dibs_init(void)  { return 0; }
 static inline void jarvis_dibs_exit(void)  {}
+static inline void jarvis_dibs_release_all(void) {}
 static inline long jarvis_dibs_ioctl(unsigned int cmd, void __user *uarg)
 {
-	return -ENOTSUPP;
+	return -EOPNOTSUPP;
 }
 static inline int  jarvis_dibs_write_slot(unsigned int slot,
 					  const void *data, u32 len)
 {
-	return -ENOTSUPP;
+	return -EOPNOTSUPP;
 }
 
 #endif /* CONFIG_JARVIS_DIBS */

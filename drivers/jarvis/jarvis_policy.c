@@ -61,7 +61,6 @@
 #include <linux/jiffies.h>
 #include <linux/sysfs.h>
 #include <linux/device.h>
-#include <linux/seq_buf.h>
 
 #include <uapi/linux/jarvis.h>
 #include "jarvis_policy.h"
@@ -209,6 +208,12 @@ static bool path_match(const char *prefix, const char *path)
 		return false; /* path not supplied, skip path-specific rules */
 
 	plen = strlen(prefix);
+	while (plen > 1 && prefix[plen - 1] == '/')
+		plen--;
+
+	if (plen == 1 && prefix[0] == '/')
+		return path[0] == '/';
+
 	if (strncmp(path, prefix, plen) != 0)
 		return false;
 
@@ -220,39 +225,46 @@ static bool path_match(const char *prefix, const char *path)
  * Rate limiter (simple token bucket, no floating point)
  * --------------------------------------------------------------------- */
 
-static bool ratelimit_check(struct policy_rule *rule)
+static bool ratelimit_check(struct policy_rule *rule, unsigned long *flags_unused)
 {
-	unsigned long now, elapsed;
+	unsigned long now, elapsed, rflags;
+	u64 period_jiffies = 60ULL * HZ;
+	u64 prod;
 	u32 new_tokens;
+
+	(void)flags_unused;
 
 	if (rule->ratelimit_per_min == 0)
 		return true; /* unlimited */
 
-	spin_lock(&rule->rl_lock);
+	spin_lock_irqsave(&rule->rl_lock, rflags);
 
 	now     = jiffies;
 	elapsed = now - rule->rl_last_refill;
 
-	/* Refill: ratelimit_per_min tokens per 60 seconds */
-	if (elapsed >= 60 * HZ) {
+	/* Refill: ratelimit_per_min tokens per 60 seconds, preserving sub-token remainder */
+	if (elapsed >= period_jiffies) {
 		rule->rl_tokens      = rule->ratelimit_per_min;
 		rule->rl_last_refill = now;
 	} else {
-		/* Partial refill proportional to elapsed time */
-		new_tokens = (u32)((u64)elapsed * rule->ratelimit_per_min / (60 * HZ));
+		prod = (u64)elapsed * rule->ratelimit_per_min;
+		new_tokens = (u32)(prod / period_jiffies);
 		rule->rl_tokens = min(rule->rl_tokens + new_tokens,
 				      rule->ratelimit_per_min);
-		if (new_tokens > 0)
-			rule->rl_last_refill = now;
+		if (new_tokens > 0) {
+			unsigned long step = (unsigned long)(((u64)new_tokens * period_jiffies) /
+							     rule->ratelimit_per_min);
+			rule->rl_last_refill += step ? step : elapsed;
+		}
 	}
 
 	if (rule->rl_tokens > 0) {
 		rule->rl_tokens--;
-		spin_unlock(&rule->rl_lock);
+		spin_unlock_irqrestore(&rule->rl_lock, rflags);
 		return true;
 	}
 
-	spin_unlock(&rule->rl_lock);
+	spin_unlock_irqrestore(&rule->rl_lock, rflags);
 	return false;
 }
 
@@ -279,9 +291,14 @@ bool jarvis_policy_check(const char *server, const char *tool, const char *path,
 			 enum jarvis_policy_tier *tier_out)
 {
 	struct policy_rule *rule;
-	bool allowed = false;
+	enum jarvis_policy_tier resolved_tier = JARVIS_TIER_ELEVATED;
+	u32 rate_limit = 0;
+	unsigned long flags;
+	bool allowed = true;
+	bool matched_forbidden = false;
+	bool rate_limited = false;
 
-	read_lock(&policy_lock);
+	read_lock_irqsave(&policy_lock, flags);
 
 	list_for_each_entry(rule, &policy_list, node) {
 		if (!pattern_match(rule->pattern, server, tool))
@@ -289,31 +306,36 @@ bool jarvis_policy_check(const char *server, const char *tool, const char *path,
 		if (!path_match(rule->path_prefix, path))
 			continue;
 
-		*tier_out = rule->tier;
+		resolved_tier = rule->tier;
+		rate_limit = rule->ratelimit_per_min;
 
 		if (rule->tier == JARVIS_TIER_FORBIDDEN) {
-			if (path && path[0])
-				pr_info("FORBIDDEN: %s:%s path=%s\n",
-					server, tool, path);
-			else
-				pr_info("FORBIDDEN: %s:%s\n", server, tool);
 			allowed = false;
+			matched_forbidden = true;
 		} else {
-			allowed = ratelimit_check(rule);
-			if (!allowed)
-				pr_warn("rate-limited: %s:%s (tier=%u, limit=%u/min)\n",
-					server, tool, rule->tier,
-					rule->ratelimit_per_min);
+			allowed = ratelimit_check(rule, &flags);
+			rate_limited = !allowed;
 		}
-		goto out;
+		goto out_unlock;
 	}
 
-	/* No rule matched — default to ELEVATED, allowed */
-	*tier_out = JARVIS_TIER_ELEVATED;
-	allowed   = true;
+out_unlock:
+	read_unlock_irqrestore(&policy_lock, flags);
 
-out:
-	read_unlock(&policy_lock);
+	if (tier_out)
+		*tier_out = resolved_tier;
+
+	if (matched_forbidden) {
+		if (path && path[0])
+			pr_info_ratelimited("FORBIDDEN: %s:%s path=%s\n",
+					    server, tool, path);
+		else
+			pr_info_ratelimited("FORBIDDEN: %s:%s\n", server, tool);
+	} else if (rate_limited) {
+		pr_warn_ratelimited("rate-limited: %s:%s (tier=%u, limit=%u/min)\n",
+				    server, tool, resolved_tier, rate_limit);
+	}
+
 	return allowed;
 }
 EXPORT_SYMBOL_GPL(jarvis_policy_check);
@@ -324,6 +346,8 @@ EXPORT_SYMBOL_GPL(jarvis_policy_check);
 
 long jarvis_policy_ioctl(unsigned int cmd, void __user *uarg)
 {
+	unsigned long flags;
+
 	switch (cmd) {
 
 	case JARVIS_IOC_POLICY_ADD: {
@@ -341,17 +365,9 @@ long jarvis_policy_ioctl(unsigned int cmd, void __user *uarg)
 		if (!strchr(entry.pattern, ':'))
 			return -EINVAL;
 
-		write_lock(&policy_lock);
-		if (rule_count >= MAX_POLICY_RULES) {
-			write_unlock(&policy_lock);
-			return -ENOSPC;
-		}
-
-		rule = kzalloc(sizeof(*rule), GFP_ATOMIC);
-		if (!rule) {
-			write_unlock(&policy_lock);
+		rule = kzalloc(sizeof(*rule), GFP_KERNEL);
+		if (!rule)
 			return -ENOMEM;
-		}
 
 		strscpy(rule->pattern, entry.pattern, sizeof(rule->pattern));
 		strscpy(rule->path_prefix, entry.path_prefix,
@@ -362,10 +378,17 @@ long jarvis_policy_ioctl(unsigned int cmd, void __user *uarg)
 		rule->rl_tokens      = entry.ratelimit_per_min;
 		rule->rl_last_refill = jiffies;
 
+		write_lock_irqsave(&policy_lock, flags);
+		if (rule_count >= MAX_POLICY_RULES) {
+			write_unlock_irqrestore(&policy_lock, flags);
+			kfree(rule);
+			return -ENOSPC;
+		}
+
 		/* Insert at head (highest priority) */
 		list_add(&rule->node, &policy_list);
 		rule_count++;
-		write_unlock(&policy_lock);
+		write_unlock_irqrestore(&policy_lock, flags);
 
 		pr_info("policy added: \"%s\" path=\"%s\" tier=%u rate=%u/min\n",
 			entry.pattern, entry.path_prefix,
@@ -383,7 +406,7 @@ long jarvis_policy_ioctl(unsigned int cmd, void __user *uarg)
 		if (copy_from_user(pattern, uarg, sizeof(pattern) - 1))
 			return -EFAULT;
 
-		write_lock(&policy_lock);
+		write_lock_irqsave(&policy_lock, flags);
 		list_for_each_entry_safe(rule, tmp, &policy_list, node) {
 			if (strncmp(rule->pattern, pattern,
 				    JARVIS_POLICY_PATTERN_LEN) == 0) {
@@ -391,10 +414,9 @@ long jarvis_policy_ioctl(unsigned int cmd, void __user *uarg)
 				kfree(rule);
 				rule_count--;
 				found = true;
-				break;
 			}
 		}
-		write_unlock(&policy_lock);
+		write_unlock_irqrestore(&policy_lock, flags);
 
 		return found ? 0 : -ENOENT;
 	}
@@ -439,12 +461,13 @@ static ssize_t policy_table_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
 	struct policy_rule *rule;
+	unsigned long flags;
 	ssize_t len = 0;
 	static const char * const tier_names[] = {
 		"safe", "elevated", "dangerous", "forbidden"
 	};
 
-	read_lock(&policy_lock);
+	read_lock_irqsave(&policy_lock, flags);
 	list_for_each_entry(rule, &policy_list, node) {
 		const char *tier_str = (rule->tier < ARRAY_SIZE(tier_names))
 					? tier_names[rule->tier] : "?";
@@ -456,7 +479,7 @@ static ssize_t policy_table_show(struct device *dev,
 		if (len >= PAGE_SIZE - 80)
 			break;
 	}
-	read_unlock(&policy_lock);
+	read_unlock_irqrestore(&policy_lock, flags);
 
 	return len ?: sysfs_emit(buf, "(empty)\n");
 }
@@ -480,6 +503,7 @@ int jarvis_policy_load_defaults(void)
 {
 	LIST_HEAD(defaults);
 	struct policy_rule *rule, *tmp;
+	unsigned long flags;
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(jarvis_default_policy); i++) {
@@ -503,14 +527,14 @@ int jarvis_policy_load_defaults(void)
 	}
 
 	/* Publish a complete table; allocation failure preserves the old rules. */
-	write_lock(&policy_lock);
+	write_lock_irqsave(&policy_lock, flags);
 	list_for_each_entry_safe(rule, tmp, &policy_list, node) {
 		list_del(&rule->node);
 		kfree(rule);
 	}
 	list_splice_init(&defaults, &policy_list);
 	rule_count = ARRAY_SIZE(jarvis_default_policy);
-	write_unlock(&policy_lock);
+	write_unlock_irqrestore(&policy_lock, flags);
 	return 0;
 
 free_defaults:
@@ -525,6 +549,25 @@ free_defaults:
  * Init / exit
  * --------------------------------------------------------------------- */
 
+int jarvis_policy_sysfs_init(struct device *parent_dev)
+{
+	unsigned long flags;
+	unsigned int count;
+	int rc;
+
+	rc = sysfs_create_group(&parent_dev->kobj, &jarvis_policy_attr_group);
+	if (rc) {
+		pr_err("failed to create policy sysfs group: %d\n", rc);
+		return rc;
+	}
+
+	read_lock_irqsave(&policy_lock, flags);
+	count = rule_count;
+	read_unlock_irqrestore(&policy_lock, flags);
+	pr_info("policy engine ready (%u rules)\n", count);
+	return 0;
+}
+
 int jarvis_policy_init(struct device *parent_dev)
 {
 	int rc;
@@ -533,25 +576,22 @@ int jarvis_policy_init(struct device *parent_dev)
 	if (rc)
 		return rc;
 
-	rc = sysfs_create_group(&parent_dev->kobj, &jarvis_policy_attr_group);
-	if (rc)
-		pr_err("failed to create policy sysfs group: %d\n", rc);
-	else
-		pr_info("policy engine ready (%u rules)\n", rule_count);
-	return rc;
+	return jarvis_policy_sysfs_init(parent_dev);
 }
 
 void jarvis_policy_exit(struct device *parent_dev)
 {
 	struct policy_rule *rule, *tmp;
+	unsigned long flags;
 
-	sysfs_remove_group(&parent_dev->kobj, &jarvis_policy_attr_group);
+	if (parent_dev)
+		sysfs_remove_group(&parent_dev->kobj, &jarvis_policy_attr_group);
 
-	write_lock(&policy_lock);
+	write_lock_irqsave(&policy_lock, flags);
 	list_for_each_entry_safe(rule, tmp, &policy_list, node) {
 		list_del(&rule->node);
 		kfree(rule);
 	}
 	rule_count = 0;
-	write_unlock(&policy_lock);
+	write_unlock_irqrestore(&policy_lock, flags);
 }

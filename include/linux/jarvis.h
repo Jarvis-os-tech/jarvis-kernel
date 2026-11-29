@@ -47,9 +47,25 @@ bool jarvis_policy_check(const char *server, const char *tool, const char *path,
 static inline bool jarvis_policy_check(const char *server, const char *tool,
 				       const char *path,
 				       enum jarvis_policy_tier *tier_out)
-{ return true; }
+{
+	if (tier_out)
+		*tier_out = JARVIS_TIER_ELEVATED;
+	return true;
+}
 
 #endif /* IS_ENABLED(CONFIG_JARVIS_POLICY) */
+
+#if IS_ENABLED(CONFIG_JARVIS_DIBS)
+
+int jarvis_dibs_write_slot(unsigned int slot, const void *data, u32 len);
+
+#else
+
+static inline int jarvis_dibs_write_slot(unsigned int slot, const void *data,
+					 u32 len)
+{ return -EOPNOTSUPP; }
+
+#endif /* IS_ENABLED(CONFIG_JARVIS_DIBS) */
 
 #if IS_ENABLED(CONFIG_JARVIS_KEYS)
 
