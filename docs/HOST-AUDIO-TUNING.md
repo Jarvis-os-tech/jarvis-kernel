@@ -1,7 +1,7 @@
 # JARVIS OS Host Audio & Boot Tuning Guide
 
 This document records the companion host-level configuration needed alongside
-`linux-jarvisos 1:1.0-2` to eliminate Intel Alder Lake SOF XRUNs, follower
+`linux-jarvisos 1:1.0-3` to eliminate Intel Alder Lake SOF XRUNs, follower
 resyncs, P-core throttling, and zram reclaim stalls.
 
 ## 1. Kernel Boot Parameters (`/etc/default/limine`)
@@ -83,17 +83,33 @@ Include `pw-cli` cleanly under `LowLatency_RT` alongside `pipewire`,
 {"name": "pw-cli", "type": "LowLatency_RT"}
 ```
 
-## 6. Package Upgrade Workflow (After Building & KVM Verification)
+## 6. PipeWire ALSA/SOF Quantum Floor (User Session)
+
+Intel Alder Lake SOF (`snd_sof_pci_intel_tgl`) hits XRUNs when PipeWire negotiates quanta below 256 samples (5.33 ms at 48 kHz). Alongside the kernel HDA/SOF settings and `JARVIS-OS`'s WebRTC AEC FTZ/DAZ denormal guard, configure a 512-sample minimum quantum in `~/.config/pipewire/pipewire.conf.d/99-jarvis-audio.conf` (kept in sync with `JARVIS-OS/config/pipewire/99-jarvis-audio.conf`):
+
+```ini
+context.properties = {
+    default.clock.min-quantum = 512
+}
+```
+
+Reload user audio services after creating or modifying this drop-in:
+
+```bash
+systemctl --user restart pipewire wireplumber
+```
+
+## 7. Package Upgrade Workflow (After Building & KVM Verification)
 
 ```bash
 sudo pacman -U \
-  "out/linux-jarvisos-1:1.0-2-x86_64.pkg.tar.zst" \
-  "out/linux-jarvisos-headers-1:1.0-2-x86_64.pkg.tar.zst"
+  "out/linux-jarvisos-1:1.0-3-x86_64.pkg.tar.zst" \
+  "out/linux-jarvisos-headers-1:1.0-3-x86_64.pkg.tar.zst"
 ```
 
 After rebooting into the updated UKI, verify:
 
-- `uname -r` reports `7.3.6-2-jarvisos1.0`
+- `uname -r` reports `7.3.7-3-jarvisos1.0`
 - `cat /proc/cmdline` includes `threadirqs`
 - `cat /sys/module/module/parameters/sig_enforce` reports `Y`
 - `pw-top` runs cleanly with zero sustained XRUN `ERR` growth

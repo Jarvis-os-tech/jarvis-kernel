@@ -14,9 +14,9 @@ pkgname=("$pkgbase" "$pkgbase-headers")
 # 1.0 an upgrade from packages previously numbered after the upstream kernel.
 epoch=1
 pkgver=1.0
-pkgrel=2
-_srcname=cachyos-7.3.6-1
-pkgdesc='JARVIS OS Kernel 1.0 — CachyOS Linux 7.3.6 with JARVIS audio-tuned policy drivers'
+pkgrel=3
+_srcname=cachyos-7.3.7-2
+pkgdesc='JARVIS OS Kernel 1.0 — CachyOS Linux 7.3.7 with JARVIS audio-tuned policy drivers'
 arch=('x86_64')
 url='https://github.com/Jarvis-os-tech/jarvis-kernel'
 license=('GPL-2.0-only')
@@ -31,7 +31,7 @@ makedepends=(
   libelf
   libgcc
   openssl
-  'pahole>=1:1.32-2'
+  'pahole>=1:1.32-1'
   perl
   python
   tar
@@ -58,7 +58,7 @@ source=(
 )
 
 b2sums=(
-  '67e2a98ad5df5469afae493c34a3f2155932abb94b16c016a8782790bf3a305f91c03b126555294bd4f88d74952bb997f4839b5769980dafbcad08d0579ac7ea'
+  '419c407abe8f7c67e4aac300cef906a421addc873c760724d7a2a6306af5be3d3a34e9b6f8fb54a8dcd494fa347112e50debdd92c43f87694ce256845c414e17'
   'e6fc382da6b317f14b0ffe1e22e120ea8c9efa03a95ee58360765629b7b81f89e98f04349134232215ae0ff8aa10c2200a7551a3c3aeb1e5d1fb1e4c5673f0e9'
   'f89e1e7c3e0b3448d50c7ba73851cbb7c1272fc201c3d6a201aa9f573dbc4240924ae867daf87a0204c04162cfe8219f0e7a49063feb46cb871afc4b60dc80d4'
   '355a279dea4edf0148cc6499b770bb6d07c55623ea334e6b0db52eba746454d5afafe58bbcf357c9bc53aaa1319a610cd167dba77f6c866835077aed85a2d45c'
@@ -172,7 +172,7 @@ package_linux-jarvisos() {
 
 package_linux-jarvisos-headers() {
   pkgdesc="Headers and scripts for building modules for $pkgbase"
-  depends=('binutils' 'glibc' 'libelf' 'openssl' 'pahole>=1:1.32-2' 'zlib' 'zstd' 'clang' 'llvm' 'lld' "$pkgbase=$epoch:$pkgver-$pkgrel")
+  depends=('binutils' 'glibc' 'libelf' 'openssl' 'pahole>=1:1.32-1' 'zlib' 'zstd' 'clang' 'llvm' 'lld' "$pkgbase=$epoch:$pkgver-$pkgrel")
   provides=('LINUX-HEADERS')
 
   cd "$srcdir/$_srcname"

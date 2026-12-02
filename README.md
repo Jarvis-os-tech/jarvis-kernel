@@ -1,6 +1,6 @@
-# `jarvis-kernel` (`linux-jarvisos 1:1.0-2`)
+# `jarvis-kernel` (`linux-jarvisos 1:1.0-3`)
 
-Custom Linux kernel (`7.3.6-2-jarvisos1.0`) for **JARVIS OS**, combining the CachyOS `7.3.6` kernel base, BORE CPU scheduler, ADIOS `3.3.0` I/O scheduler, TCP BBRv3, Omarchy desktop tuning, and the in-tree `drivers/jarvis/` AI integration module (`/dev/jarvis`).
+Custom Linux kernel (`7.3.7-3-jarvisos1.0`) for **JARVIS OS**, combining the CachyOS `7.3.7` kernel base, BORE CPU scheduler, ADIOS `3.3.0` I/O scheduler, TCP BBRv3, Omarchy desktop tuning, and the in-tree `drivers/jarvis/` AI integration module (`/dev/jarvis`).
 
 ---
 
@@ -8,7 +8,7 @@ Custom Linux kernel (`7.3.6-2-jarvisos1.0`) for **JARVIS OS**, combining the Cac
 
 | Component | Configuration / Details |
 |---|---|
-| **Base Kernel** | CachyOS `cachyos-7.3.6-1` (`CONFIG_CACHY=y`, Clang ThinLTO, `-O3`, `x86-64-v3`) |
+| **Base Kernel** | CachyOS `cachyos-7.3.7-2` (`CONFIG_CACHY=y`, Clang ThinLTO, `-O3`, `x86-64-v3`) |
 | **CPU Scheduler** | BORE (`patches/0001-bore-cachy.patch`, `CONFIG_SCHED_BORE=y`, `1000 Hz`, `PREEMPT_DYNAMIC`, `NO_HZ_IDLE`, `IRQ_FORCED_THREADING`) |
 | **I/O Scheduler** | ADIOS `3.3.0` default MQ scheduler (`CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y`, BFQ + Kyber available) |
 | **Networking** | TCP BBRv3 default (`CONFIG_DEFAULT_TCP_CONG="bbr3"`) + Fair Queue (`CONFIG_DEFAULT_FQ=y`) |
@@ -82,27 +82,27 @@ jarvis-kernel/
 
 ### 2. Build Arch Packages (`linux-jarvisos` & `linux-jarvisos-headers`)
 
-`makepkg` downloads `cachyos-7.3.6-1.tar.gz` automatically from upstream CachyOS releases and verifies its BLAKE2b checksum. Requires Arch kernel build tools (`clang`, `lld`, `llvm`, `pahole`, `bison`, `flex`, `cpio`, `bc`, `makepkg`) and ~18–25 GiB free disk space:
+`makepkg` downloads `cachyos-7.3.7-2.tar.gz` automatically from upstream CachyOS releases and verifies its BLAKE2b checksum. Requires Arch kernel build tools (`clang`, `lld`, `llvm`, `pahole`, `bison`, `flex`, `cpio`, `bc`, `makepkg`) and ~18–25 GiB free disk space:
 
 ```bash
 ./scripts/build-kernel.sh
 ```
 
 Built packages are written to `out/`:
-- `out/linux-jarvisos-1:1.0-2-x86_64.pkg.tar.zst`
-- `out/linux-jarvisos-headers-1:1.0-2-x86_64.pkg.tar.zst`
+- `out/linux-jarvisos-1:1.0-3-x86_64.pkg.tar.zst`
+- `out/linux-jarvisos-headers-1:1.0-3-x86_64.pkg.tar.zst`
 
 ### 3. Run KVM Verification Gates
 
 ```bash
 # Package metadata, forced module signature, and KVM smoke + policy reset race gate
 ./scripts/test-package-kvm.sh \
-  out/linux-jarvisos-1:1.0-2-x86_64.pkg.tar.zst \
-  out/linux-jarvisos-headers-1:1.0-2-x86_64.pkg.tar.zst
+  out/linux-jarvisos-1:1.0-3-x86_64.pkg.tar.zst \
+  out/linux-jarvisos-headers-1:1.0-3-x86_64.pkg.tar.zst
 
 # Full-OS reflink clone install and boot verification (requires signed package or ALLOW_UNSIGNED_LOCAL=1)
 SOURCE_VM_DISK=/path/to/offline-desktop.raw ALLOW_UNSIGNED_LOCAL=1 \
-  ./scripts/test-kvm-full-os.sh out/linux-jarvisos-1:1.0-2-x86_64.pkg.tar.zst
+  ./scripts/test-kvm-full-os.sh out/linux-jarvisos-1:1.0-3-x86_64.pkg.tar.zst
 ```
 
 ---
